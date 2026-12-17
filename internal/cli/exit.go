@@ -32,15 +32,21 @@ type cliErrorBody struct {
 
 // WriteError emits a classified error in JSON or human mode and returns the stable exit code.
 func WriteError(stderr io.Writer, human bool, err error) int {
-	return writeError(stderr, human, err)
+	return writeErrorContext(context.Background(), stderr, human, err)
 }
 
-func writeError(stderr io.Writer, human bool, err error) int {
+// WriteErrorContext emits a classified error in JSON or human mode with context cancellation
+// so a stalled stderr pipe never prevents prompt SIGTERM/SIGINT shutdown.
+func WriteErrorContext(ctx context.Context, stderr io.Writer, human bool, err error) int {
+	return writeErrorContext(ctx, stderr, human, err)
+}
+
+func writeErrorContext(ctx context.Context, stderr io.Writer, human bool, err error) int {
 	code, body := classifyError(err)
 	if human {
 		var buf bytes.Buffer
 		fmt.Fprintf(&buf, "Error: %s\n", sanitizeText(body.Message))
-		_, _ = stderr.Write(buf.Bytes())
+		_ = writeBytesContext(ctx, stderr, buf.Bytes())
 		return code
 	}
 
@@ -49,7 +55,7 @@ func writeError(stderr io.Writer, human bool, err error) int {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(cliErrorEnvelope{Error: body})
-	_, _ = stderr.Write(geodesia.EscapeJSONDisplayControls(buf.Bytes()))
+	_ = writeBytesContext(ctx, stderr, geodesia.EscapeJSONDisplayControls(buf.Bytes()))
 	return code
 }
 

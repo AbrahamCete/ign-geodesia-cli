@@ -20,16 +20,34 @@ import (
 
 const (
 	defaultProtocolVersion      = "2025-06-18"
-	maxFrameBytes               = 10 << 20 // 10 MiB JSON payload per line (excluding trailing LF/CRLF)
+	maxFrameBytes               = 2 << 20 // 2 MiB JSON payload per line (excluding trailing LF/CRLF)
+	maxRequestIDBytes           = 1024    // 1 KiB max raw JSON request ID size
+	maxReflectedDiagLen         = 128     // Max reflected token length in error diagnostics
 	maxConcurrentToolCalls      = 4
 	maxInflightToolCalls        = 16
 	defaultToolTimeout          = 25 * time.Second
 	eofDrainTimeout             = 5 * time.Second
 	defaultWriteShutdownTimeout = 150 * time.Millisecond
 	writerQueueCapacity         = maxInflightToolCalls + 16
+	maxActiveIDs                = writerQueueCapacity + maxInflightToolCalls
 	defaultMaxToolResponseBytes = 2 << 20 // 2 MiB compact per-frame budget
 	defaultMaxQueuedOutputBytes = 8 << 20 // 8 MiB aggregate queued output byte budget
 	maxJSONValidationDepth      = 64
+	maxMCPJSONTokens            = 65536
+	maxMCPObjectKeys            = 512
+)
+
+var (
+	errFrameBudgetExceeded = errors.New("serialized frame exceeded byte budget")
+
+	mcpEnvelopeReservedKeys = map[string]bool{
+		"jsonrpc": true,
+		"id":      true,
+		"method":  true,
+		"params":  true,
+		"result":  true,
+		"error":   true,
+	}
 )
 
 var supportedProtocolVersions = map[string]bool{
@@ -89,6 +107,7 @@ type readEvent struct {
 
 type inflightEntry struct {
 	token          uint64
+	isTool         bool
 	cancel         context.CancelFunc
 	clientCanceled *atomic.Bool
 }
@@ -137,6 +156,9 @@ func newOutboundQueue(maxCount, maxBytes int) *outboundQueue {
 }
 
 func (q *outboundQueue) push(ctx context.Context, stallTimeout time.Duration, f outboundFrame) error {
+	if len(f.payload) > q.maxBytes {
+		return errors.New("outbound frame exceeds aggregate queue byte budget")
+	}
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -150,7 +172,7 @@ func (q *outboundQueue) push(ctx context.Context, stallTimeout time.Duration, f 
 			q.mu.Unlock()
 			return io.ErrClosedPipe
 		}
-		if len(q.frames) == 0 || (len(q.frames) < q.maxCount && q.bytes+len(f.payload) <= q.maxBytes) {
+		if len(q.frames) < q.maxCount && q.bytes+len(f.payload) <= q.maxBytes {
 			q.frames = append(q.frames, f)
 			q.bytes += len(f.payload)
 			close(q.itemCh)
@@ -298,18 +320,20 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 		}
 	}()
 
+	frameLimit := opts.maxToolResponseBytes
+	if opts.maxQueuedOutputBytes > 0 && opts.maxQueuedOutputBytes < frameLimit {
+		frameLimit = opts.maxQueuedOutputBytes
+	}
+
 	sendFrame := func(resp rpcResponse, onDone func()) error {
 		if err := getWriteErr(); err != nil {
 			return err
 		}
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(resp); err != nil {
+		payload, err := encodeBoundedResponseLine(resp, frameLimit)
+		if err != nil {
 			return err
 		}
-		payload := geodesia.EscapeJSONDisplayControls(buf.Bytes())
-		err := outQ.push(sessionCtx, opts.eofDrainTimeout, outboundFrame{
+		err = outQ.push(sessionCtx, opts.eofDrainTimeout, outboundFrame{
 			payload: payload,
 			onDone:  onDone,
 		})
@@ -336,12 +360,14 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 
 	var inflightMu sync.Mutex
 	inflight := map[string]inflightEntry{}
+	inflightToolCount := 0
 	var tokenSeq atomic.Uint64
+	var eofExpired atomic.Bool
 	sem := make(chan struct{}, maxConcurrentToolCalls)
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(drain time.Duration) {
+	waitWorkers := func(drain time.Duration) bool {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
@@ -350,23 +376,52 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 		if drain <= 0 {
 			sessionCancel()
 			<-done
-			return
+			return false
 		}
 		timer := time.NewTimer(drain)
 		defer timer.Stop()
 		select {
 		case <-done:
+			return false
 		case <-ctx.Done():
 			sessionCancel()
 			<-done
+			return false
 		case <-timer.C:
-			sessionCancel()
-			<-done
+			// EOF drain timer expired with active tool workers still running.
+			// Cancel only active non-client-canceled tool contexts first so workers can emit
+			// correlated timeout responses before closing the outbound queue.
+			eofExpired.Store(true)
+			inflightMu.Lock()
+			hasIncomplete := false
+			for _, entry := range inflight {
+				if entry.isTool && entry.cancel != nil {
+					if entry.clientCanceled == nil || !entry.clientCanceled.Load() {
+						hasIncomplete = true
+					}
+					entry.cancel()
+				}
+			}
+			inflightMu.Unlock()
+
+			grace := opts.writeShutdownTimeout
+			if grace < 250*time.Millisecond {
+				grace = 250 * time.Millisecond
+			}
+			graceTimer := time.NewTimer(grace)
+			defer graceTimer.Stop()
+			select {
+			case <-done:
+			case <-graceTimer.C:
+				sessionCancel()
+				<-done
+			}
+			return hasIncomplete
 		}
 	}
 
 	shutdown := func(eofDrain time.Duration) error {
-		waitWorkers(eofDrain)
+		incompleteDrain := waitWorkers(eofDrain)
 		outQ.close()
 
 		if eofDrain > 0 && ctx.Err() == nil && getWriteErr() == nil {
@@ -374,7 +429,13 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 			defer flushTimer.Stop()
 			select {
 			case <-writerDone:
-				return getWriteErr()
+				if werr := getWriteErr(); werr != nil {
+					return werr
+				}
+				if incompleteDrain {
+					return errors.New("stdin EOF drain timed out with incomplete in-flight tool calls")
+				}
+				return nil
 			case <-ctx.Done():
 			case <-flushTimer.C:
 				sessionCancel()
@@ -393,7 +454,13 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 		case <-timer.C:
 			outQ.drainOnAbort()
 		}
-		return getWriteErr()
+		if werr := getWriteErr(); werr != nil {
+			return werr
+		}
+		if incompleteDrain && ctx.Err() == nil {
+			return errors.New("stdin EOF drain timed out with incomplete in-flight tool calls")
+		}
+		return nil
 	}
 
 	for {
@@ -499,10 +566,19 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 		}
 		var extErr error
 		for k, v := range raw {
-			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
+			if mcpEnvelopeReservedKeys[k] {
 				continue
 			}
-			if err := validateJSONStreaming(sessionCtx, v, maxJSONValidationDepth); err != nil {
+			for reserved := range mcpEnvelopeReservedKeys {
+				if strings.EqualFold(k, reserved) {
+					extErr = fmt.Errorf("ambiguous case-variant alias for reserved JSON-RPC field %q", reserved)
+					break
+				}
+			}
+			if extErr != nil {
+				break
+			}
+			if err := validateJSONStreaming(sessionCtx, v, maxJSONValidationDepth-1); err != nil {
 				if sessionCtx.Err() != nil {
 					return shutdown(0)
 				}
@@ -545,10 +621,10 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 		if !hasID {
 			if method == "notifications/cancelled" {
 				if p, ok := raw["params"]; ok {
-					if err := validateJSONStreaming(sessionCtx, p, maxJSONValidationDepth); err == nil {
+					if err := validateJSONStreaming(sessionCtx, p, maxJSONValidationDepth-1); err == nil {
 						if key, ok := parseCancelledNotificationParams(p); ok {
 							inflightMu.Lock()
-							if entry, exists := inflight[key]; exists {
+							if entry, exists := inflight[key]; exists && entry.isTool && entry.cancel != nil {
 								entry.clientCanceled.Store(true)
 								entry.cancel()
 							}
@@ -562,7 +638,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 
 		idKey, validID := canonicalRequestID(idRaw)
 		if !validID {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a string or integer"}}); err != nil {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a bounded string or integer"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -571,26 +647,62 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 			continue
 		}
 
+		// Reserve active request ID across ALL request kinds (synchronous and tool calls)
+		// through write completion or abort. Collisions reject with id:null and zero I/O.
+		tok := tokenSeq.Add(1)
 		inflightMu.Lock()
-		_, dupInflight := inflight[idKey]
-		inflightMu.Unlock()
-		if dupInflight {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
+		if _, dup := inflight[idKey]; dup {
+			inflightMu.Unlock()
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: duplicate active request id"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
 				return err
 			}
 			continue
+		}
+		if len(inflight) >= maxActiveIDs {
+			inflightMu.Unlock()
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many active requests"}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+		inflight[idKey] = inflightEntry{token: tok}
+		inflightMu.Unlock()
+
+		var releaseOnce sync.Once
+		releaseID := func() {
+			releaseOnce.Do(func() {
+				inflightMu.Lock()
+				if cur, exists := inflight[idKey]; exists && cur.token == tok {
+					if cur.isTool && inflightToolCount > 0 {
+						inflightToolCount--
+					}
+					delete(inflight, idKey)
+				}
+				inflightMu.Unlock()
+			})
+		}
+		sendReserved := func(resp rpcResponse) error {
+			err := sendFrame(resp, releaseID)
+			if err != nil {
+				releaseID()
+			}
+			return err
 		}
 
 		params, hasParams := raw["params"]
 		if hasParams {
-			if err := validateJSONStreaming(sessionCtx, params, maxJSONValidationDepth); err != nil {
+			if err := validateJSONStreaming(sessionCtx, params, maxJSONValidationDepth-1); err != nil {
 				if sessionCtx.Err() != nil {
+					releaseID()
 					return shutdown(0)
 				}
-				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
+				if serr := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -603,7 +715,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 		switch method {
 		case "initialize":
 			if initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
+				if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -615,7 +727,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 			if okInit {
 				initialized = true
 			}
-			if err := send(resp); err != nil {
+			if err := sendReserved(resp); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -625,7 +737,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 		case "ping":
 			if hasParams {
 				if err := validateEmptyObjectParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
+					if serr := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
 						if werr := shutdown(0); werr != nil {
 							return werr
 						}
@@ -634,7 +746,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
+			if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -643,7 +755,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 
 		case "tools/list":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+				if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -653,7 +765,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 			}
 			if hasParams {
 				if err := validateToolsListParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
+					if serr := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
 						if werr := shutdown(0); werr != nil {
 							return werr
 						}
@@ -662,7 +774,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
+			if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -671,7 +783,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 
 		case "tools/call":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+				if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -680,7 +792,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 				continue
 			}
 			if !hasParams {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
+				if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -690,14 +802,13 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 			}
 
 			reqCtx, cancel := context.WithTimeout(sessionCtx, opts.toolTimeout)
-			tok := tokenSeq.Add(1)
 			clientCanceled := &atomic.Bool{}
 
 			inflightMu.Lock()
-			if _, dup := inflight[idKey]; dup {
+			if inflightToolCount >= maxInflightToolCalls {
 				inflightMu.Unlock()
 				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
+				if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -705,18 +816,8 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 				}
 				continue
 			}
-			if len(inflight) >= maxInflightToolCalls {
-				inflightMu.Unlock()
-				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
-					if werr := shutdown(0); werr != nil {
-						return werr
-					}
-					return err
-				}
-				continue
-			}
-			inflight[idKey] = inflightEntry{token: tok, cancel: cancel, clientCanceled: clientCanceled}
+			inflightToolCount++
+			inflight[idKey] = inflightEntry{token: tok, isTool: true, cancel: cancel, clientCanceled: clientCanceled}
 			inflightMu.Unlock()
 
 			idCopy := append(json.RawMessage(nil), idRaw...)
@@ -725,16 +826,6 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				var releaseOnce sync.Once
-				releaseID := func() {
-					releaseOnce.Do(func() {
-						inflightMu.Lock()
-						if cur, exists := inflight[idKey]; exists && cur.token == tok {
-							delete(inflight, idKey)
-						}
-						inflightMu.Unlock()
-					})
-				}
 				enqueued := false
 				defer func() {
 					cancel()
@@ -747,22 +838,46 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
-					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						resp := toolJSONResponseBudget(idCopy, map[string]any{
-							"error": map[string]any{
-								"code":    "timeout",
-								"message": "tool call timed out waiting for execution slot",
-							},
-						}, true, opts.maxToolResponseBytes)
-						if err := sendFrame(resp, releaseID); err == nil {
-							enqueued = true
+					if !clientCanceled.Load() && ctx.Err() == nil && sessionCtx.Err() == nil {
+						if eofExpired.Load() {
+							resp := toolJSONResponseBudget(idCopy, map[string]any{
+								"error": map[string]any{
+									"code":    "timeout",
+									"message": "tool call aborted: stdin EOF drain timeout exceeded",
+								},
+							}, true, frameLimit)
+							if err := sendFrame(resp, releaseID); err == nil {
+								enqueued = true
+							}
+						} else if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+							resp := toolJSONResponseBudget(idCopy, map[string]any{
+								"error": map[string]any{
+									"code":    "timeout",
+									"message": "tool call timed out waiting for execution slot",
+								},
+							}, true, frameLimit)
+							if err := sendFrame(resp, releaseID); err == nil {
+								enqueued = true
+							}
 						}
 					}
 					return
 				}
 
-				resp := handleToolCall(reqCtx, client, idCopy, paramsCopy, opts.maxToolResponseBytes)
+				resp := handleToolCall(reqCtx, client, idCopy, paramsCopy, frameLimit)
 				if clientCanceled.Load() || sessionCtx.Err() != nil {
+					return
+				}
+				if eofExpired.Load() && ctx.Err() == nil {
+					timeoutResp := toolJSONResponseBudget(idCopy, map[string]any{
+						"error": map[string]any{
+							"code":    "timeout",
+							"message": "tool call aborted: stdin EOF drain timeout exceeded",
+						},
+					}, true, frameLimit)
+					if err := sendFrame(timeoutResp, releaseID); err == nil {
+						enqueued = true
+					}
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
@@ -771,7 +886,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true, opts.maxToolResponseBytes)
+					}, true, frameLimit)
 					if err := sendFrame(timeoutResp, releaseID); err == nil {
 						enqueued = true
 					}
@@ -786,7 +901,7 @@ func serveStdio(ctx context.Context, client *geodesia.Client, version string, st
 			}()
 
 		default:
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}); err != nil {
+			if err := sendReserved(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", truncateDiagnostic(method, maxReflectedDiagLen))}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -898,9 +1013,147 @@ func isJSONWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+func truncateDiagnostic(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-3]) + "..."
+}
+
+func shouldEscapeMCPDisplayRune(r rune) bool {
+	return r == 0x7f ||
+		(r >= 0x80 && r <= 0x9f) ||
+		r == 0x061c ||
+		r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x2028 || r == 0x2029
+}
+
+// boundedEscapedJSONWriter streams JSON bytes while escaping display controls on the fly
+// and aborting immediately if the escaped output would exceed maxBytes (avoiding oversized copies).
+type boundedEscapedJSONWriter struct {
+	buf      bytes.Buffer
+	maxBytes int
+	pending  [utf8.UTFMax]byte
+	pendLen  int
+}
+
+func (w *boundedEscapedJSONWriter) writeEscapedRune(r rune, raw []byte) error {
+	if shouldEscapeMCPDisplayRune(r) {
+		if w.maxBytes > 0 && w.buf.Len()+6 > w.maxBytes {
+			return errFrameBudgetExceeded
+		}
+		var esc [6]byte
+		esc[0] = '\\'
+		esc[1] = 'u'
+		const hex = "0123456789abcdef"
+		esc[2] = hex[(r>>12)&0xf]
+		esc[3] = hex[(r>>8)&0xf]
+		esc[4] = hex[(r>>4)&0xf]
+		esc[5] = hex[r&0xf]
+		w.buf.Write(esc[:])
+		return nil
+	}
+	if w.maxBytes > 0 && w.buf.Len()+len(raw) > w.maxBytes {
+		return errFrameBudgetExceeded
+	}
+	w.buf.Write(raw)
+	return nil
+}
+
+func (w *boundedEscapedJSONWriter) Write(p []byte) (int, error) {
+	in := p
+	if w.pendLen > 0 {
+		combined := make([]byte, w.pendLen+len(p))
+		copy(combined, w.pending[:w.pendLen])
+		copy(combined[w.pendLen:], p)
+		w.pendLen = 0
+		in = combined
+	}
+	for len(in) > 0 {
+		if in[0] < utf8.RuneSelf {
+			if err := w.writeEscapedRune(rune(in[0]), in[:1]); err != nil {
+				return 0, err
+			}
+			in = in[1:]
+			continue
+		}
+		if !utf8.FullRune(in) && len(in) < utf8.UTFMax {
+			w.pendLen = copy(w.pending[:], in)
+			break
+		}
+		r, size := utf8.DecodeRune(in)
+		if err := w.writeEscapedRune(r, in[:size]); err != nil {
+			return 0, err
+		}
+		in = in[size:]
+	}
+	return len(p), nil
+}
+
+func (w *boundedEscapedJSONWriter) flush() error {
+	if w.pendLen > 0 {
+		rem := w.pending[:w.pendLen]
+		w.pendLen = 0
+		if w.maxBytes > 0 && w.buf.Len()+len(rem) > w.maxBytes {
+			return errFrameBudgetExceeded
+		}
+		w.buf.Write(rem)
+	}
+	return nil
+}
+
+func encodeBoundedJSON(v any, maxBytes int) ([]byte, error) {
+	w := &boundedEscapedJSONWriter{maxBytes: maxBytes}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	if err := w.flush(); err != nil {
+		return nil, err
+	}
+	return w.buf.Bytes(), nil
+}
+
+// encodeBoundedResponseLine encodes a single NDJSON MCP frame within maxBytes (including trailing LF)
+// and guarantees a valid fallback frame whenever any response kind exceeds maxBytes.
+func encodeBoundedResponseLine(resp rpcResponse, maxBytes int) ([]byte, error) {
+	payload, err := encodeBoundedJSON(resp, maxBytes)
+	if err == nil {
+		return payload, nil
+	}
+	if !errors.Is(err, errFrameBudgetExceeded) {
+		return nil, err
+	}
+	// First fallback: compact RPC error preserving request ID.
+	if len(resp.ID) > 0 && !bytes.Equal(trimJSONWhitespace(resp.ID), []byte("null")) {
+		fb := rpcResponse{
+			JSONRPC: "2.0",
+			ID:      resp.ID,
+			Error:   &rpcError{Code: -32603, Message: "response exceeded output budget"},
+		}
+		if p, ferr := encodeBoundedJSON(fb, maxBytes); ferr == nil {
+			return p, nil
+		}
+	}
+	// Final guaranteed-small fallback when even the echoed ID cannot fit.
+	minFB := rpcResponse{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("null"),
+		Error:   &rpcError{Code: -32603, Message: "response exceeded output budget"},
+	}
+	return encodeBoundedJSON(minFB, maxBytes)
+}
+
 func canonicalRequestID(raw json.RawMessage) (string, bool) {
 	trimmed := trimJSONWhitespace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || len(trimmed) > maxRequestIDBytes || bytes.Equal(trimmed, []byte("null")) {
 		return "", false
 	}
 	if trimmed[0] == '"' {
@@ -909,6 +1162,9 @@ func canonicalRequestID(raw json.RawMessage) (string, bool) {
 		}
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", false
+		}
+		if len(s) > maxRequestIDBytes {
 			return "", false
 		}
 		return "s:" + s, true
@@ -977,7 +1233,10 @@ func parseObjectNoDuplicateKeys(raw []byte) (map[string]json.RawMessage, error) 
 			return nil, errors.New("expected string key")
 		}
 		if _, exists := fields[key]; exists {
-			return nil, fmt.Errorf("duplicate key %q", key)
+			return nil, fmt.Errorf("duplicate key %q", truncateDiagnostic(key, 64))
+		}
+		if len(fields) >= maxMCPObjectKeys {
+			return nil, errors.New("JSON object key count exceeded safety limit")
 		}
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
@@ -1034,6 +1293,9 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 			return err
 		}
 		tokensSeen++
+		if tokensSeen > maxMCPJSONTokens {
+			return errors.New("JSON token budget exceeded")
+		}
 
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
@@ -1084,7 +1346,10 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 					return errors.New("expected string key")
 				}
 				if _, dup := top.seenKeys[key]; dup {
-					return fmt.Errorf("duplicate key %q", key)
+					return fmt.Errorf("duplicate key %q", truncateDiagnostic(key, 64))
+				}
+				if len(top.seenKeys) >= maxMCPObjectKeys {
+					return errors.New("JSON object key count exceeded safety limit")
 				}
 				top.seenKeys[key] = struct{}{}
 				top.expectKey = false
@@ -1319,7 +1584,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "ign_geodetic_stations",
-			Description: "Query Spain IGN geodetic stations, vertices, benchmarks, or tide gauges by exact id, spatial bbox, lat+lon+radius_km (sorted by Haversine distance), or bounded page (limit 1..200).",
+			Description: "Query Spain IGN geodetic stations, vertices, benchmarks, or tide gauges by exact id, spatial bbox, lat+lon+radius_km (spherical Haversine distance sorted over bounded candidate pages before slicing limit), or bounded page (limit 1..200).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1328,13 +1593,13 @@ func listTools() []toolDefinition {
 					"network":       map[string]any{"type": "string", "enum": geodesia.GeodeticNetworks, "description": "Target IGN geodetic collection."},
 					"id":            map[string]any{"type": "string", "description": "Exact station/vertex/benchmark ID (e.g. ACOR, 55901, 12). Mutually exclusive with spatial/province/offset."},
 					"bbox":          bboxSchemaProp(geodesia.MaxStationBBoxSpanDeg),
-					"lat":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLat, "maximum": geodesia.SpainMaxLat, "description": "WGS84 latitude in Spain [26.0, 45.5]. Must be paired with lon."},
-					"lon":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLon, "maximum": geodesia.SpainMaxLon, "description": "WGS84 longitude in Spain [-20.0, 6.0]. Must be paired with lat."},
-					"radius_km":     map[string]any{"type": "number", "minimum": geodesia.MinStationRadiusKM, "maximum": geodesia.MaxStationRadiusKM, "description": "Search radius in kilometers around lat/lon (0.1..250, default 25)."},
+					"lat":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLat, "maximum": geodesia.SpainMaxLat, "description": "CRS84/WGS84 latitude in Spain [26.0, 45.5]. Must be paired with lon."},
+					"lon":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLon, "maximum": geodesia.SpainMaxLon, "description": "CRS84/WGS84 longitude in Spain [-20.0, 6.0]. Must be paired with lat."},
+					"radius_km":     map[string]any{"type": "number", "minimum": geodesia.MinStationRadiusKM, "maximum": geodesia.MaxStationRadiusKM, "description": "Search radius in kilometers around lat/lon (0.1..250, default 25; 100 for red_mareografos; effective max depends on latitude due to 5.0° bbox span ceiling and clips at Spain/FIR edges)."},
 					"province":      map[string]any{"type": "string", "description": "Optional client-side accent-insensitive province filter (not supported on red_mareografos)."},
-					"limit":         map[string]any{"type": "integer", "minimum": geodesia.MinLimit, "maximum": geodesia.MaxLimit, "description": "Maximum items to return (1..200, default 50)."},
+					"limit":         map[string]any{"type": "integer", "minimum": geodesia.MinLimit, "maximum": geodesia.MaxLimit, "description": "Maximum items to return (1..200, default 50; 20 for red_mareografos)."},
 					"offset":        map[string]any{"type": "integer", "minimum": 0, "maximum": geodesia.MaxOffset, "description": "Pagination offset (0..100000)."},
-					"skip_geometry": map[string]any{"type": "boolean", "description": "Pass skipGeometry=true upstream (falls back to ETRS89/WGS84 property coordinates)."},
+					"skip_geometry": map[string]any{"type": "boolean", "description": "Pass skipGeometry=true upstream (falls back to untransformed native property coordinates)."},
 				},
 			},
 			Annotations: ro,
@@ -1346,21 +1611,21 @@ func listTools() []toolDefinition {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"id":            map[string]any{"type": "string", "description": "Exact tide gauge ID (e.g. ACOR1, ALAC1)."},
+					"id":            map[string]any{"type": "string", "description": "Exact tide gauge ID (e.g. ACOR1, ALAC1). Mutually exclusive with spatial/offset."},
 					"bbox":          bboxSchemaProp(geodesia.MaxStationBBoxSpanDeg),
-					"lat":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLat, "maximum": geodesia.SpainMaxLat, "description": "WGS84 latitude in Spain [26.0, 45.5]."},
-					"lon":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLon, "maximum": geodesia.SpainMaxLon, "description": "WGS84 longitude in Spain [-20.0, 6.0]."},
-					"radius_km":     map[string]any{"type": "number", "minimum": geodesia.MinStationRadiusKM, "maximum": geodesia.MaxStationRadiusKM, "description": "Search radius in kilometers (0.1..250, default 100)."},
+					"lat":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLat, "maximum": geodesia.SpainMaxLat, "description": "CRS84/WGS84 latitude in Spain [26.0, 45.5]."},
+					"lon":           map[string]any{"type": "number", "minimum": geodesia.SpainMinLon, "maximum": geodesia.SpainMaxLon, "description": "CRS84/WGS84 longitude in Spain [-20.0, 6.0]."},
+					"radius_km":     map[string]any{"type": "number", "minimum": geodesia.MinStationRadiusKM, "maximum": geodesia.MaxStationRadiusKM, "description": "Search radius in kilometers (0.1..250, default 100; effective max depends on latitude due to 5.0° bbox span ceiling and clips at Spain/FIR edges)."},
 					"limit":         map[string]any{"type": "integer", "minimum": geodesia.MinLimit, "maximum": geodesia.MaxLimit, "description": "Maximum tide gauges to return (1..200, default 20)."},
 					"offset":        map[string]any{"type": "integer", "minimum": 0, "maximum": geodesia.MaxOffset, "description": "Pagination offset (0..100000)."},
-					"skip_geometry": map[string]any{"type": "boolean", "description": "Pass skipGeometry=true upstream."},
+					"skip_geometry": map[string]any{"type": "boolean", "description": "Pass skipGeometry=true upstream (falls back to untransformed native property coordinates)."},
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "ign_search_toponyms",
-			Description: "Search Spain's NGBE geographic place names (1.19M toponyms) by text via the official IGN NGBE viewer endpoint (POST https://visualizadores.ign.es/api/NGBE) with strict safe literal escaping.",
+			Description: "Search Spain's NGBE geographic place names (1.19M toponyms) by text via the official IGN NGBE viewer endpoint (POST https://visualizadores.ign.es/api/NGBE) with strict safe literal escaping and continuous logical pagination across 800-row upstream viewer pages.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1368,23 +1633,23 @@ func listTools() []toolDefinition {
 				"properties": map[string]any{
 					"query":    map[string]any{"type": "string", "minLength": 1, "maxLength": geodesia.MaxQueryRunes, "description": "Place-name search text (e.g. 'Cabo Ortegal', 'Sierra Nevada')."},
 					"province": map[string]any{"type": "string", "description": "Optional client-side accent-insensitive province filter."},
-					"page":     map[string]any{"type": "integer", "minimum": geodesia.MinPage, "maximum": geodesia.MaxPage, "description": "NGBE search result page (1..1000, default 1)."},
-					"limit":    map[string]any{"type": "integer", "minimum": geodesia.MinLimit, "maximum": geodesia.MaxLimit, "description": "Maximum toponyms to return from page (1..200, default 20)."},
+					"page":     map[string]any{"type": "integer", "minimum": geodesia.MinPage, "maximum": geodesia.MaxPage, "description": "Logical result page (1..1000, default 1; paginates continuously across 800-row upstream viewer pages)."},
+					"limit":    map[string]any{"type": "integer", "minimum": geodesia.MinLimit, "maximum": geodesia.MaxLimit, "description": "Maximum toponyms per logical page (1..200, default 20)."},
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "ign_nearby_toponyms",
-			Description: "Find NGBE geographic place names (namedplace) near a coordinate (lat+lon+radius_m, sorted by exact Haversine distance) or within a bounded CRS84 bbox via OGC API Features.",
+			Description: "Find NGBE geographic place names (namedplace) near a coordinate (lat+lon+radius_m, sorted by spherical Haversine distance over bounded candidate pages before slicing limit) or within a bounded CRS84 bbox via OGC API Features.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"bbox":     bboxSchemaProp(geodesia.MaxToponymBBoxSpanDeg),
-					"lat":      map[string]any{"type": "number", "minimum": geodesia.SpainMinLat, "maximum": geodesia.SpainMaxLat, "description": "WGS84 latitude in Spain [26.0, 45.5]. Must be paired with lon."},
-					"lon":      map[string]any{"type": "number", "minimum": geodesia.SpainMinLon, "maximum": geodesia.SpainMaxLon, "description": "WGS84 longitude in Spain [-20.0, 6.0]. Must be paired with lat."},
-					"radius_m": map[string]any{"type": "number", "minimum": geodesia.MinToponymRadiusM, "maximum": geodesia.MaxToponymRadiusM, "description": "Search radius in meters around lat/lon (10..25000, default 1000)."},
+					"lat":      map[string]any{"type": "number", "minimum": geodesia.SpainMinLat, "maximum": geodesia.SpainMaxLat, "description": "CRS84/WGS84 latitude in Spain [26.0, 45.5]. Must be paired with lon."},
+					"lon":      map[string]any{"type": "number", "minimum": geodesia.SpainMinLon, "maximum": geodesia.SpainMaxLon, "description": "CRS84/WGS84 longitude in Spain [-20.0, 6.0]. Must be paired with lat."},
+					"radius_m": map[string]any{"type": "number", "minimum": geodesia.MinToponymRadiusM, "maximum": geodesia.MaxToponymRadiusM, "description": "Search radius in meters around lat/lon (10..25000, default 1000; effective max depends on latitude due to 0.5° bbox span ceiling and clips at Spain/FIR edges)."},
 					"limit":    map[string]any{"type": "integer", "minimum": geodesia.MinLimit, "maximum": geodesia.MaxLimit, "description": "Maximum toponyms to return (1..200, default 20)."},
 					"offset":   map[string]any{"type": "integer", "minimum": 0, "maximum": geodesia.MaxOffset, "description": "Pagination offset (0..100000)."},
 				},
@@ -1408,7 +1673,7 @@ func parseStrictArgs(raw json.RawMessage, allowed map[string]bool) (map[string]j
 	}
 	for k, v := range fields {
 		if !allowed[k] {
-			return nil, fmt.Errorf("unknown argument %q", k)
+			return nil, fmt.Errorf("unknown argument %q", truncateDiagnostic(k, 64))
 		}
 		if bytes.Equal(trimJSONWhitespace(v), []byte("null")) {
 			return nil, fmt.Errorf("argument %q must not be null", k)
@@ -1519,6 +1784,7 @@ func decodeStationSpatialArgs(fields map[string]json.RawMessage, allowProvince b
 			return q, err
 		}
 		q.ID = s
+		q.HasID = true
 	}
 	if r, ok := fields["bbox"]; ok {
 		b, err := decodeBBoxArg(r, geodesia.MaxStationBBoxSpanDeg)
@@ -1566,6 +1832,7 @@ func decodeStationSpatialArgs(fields map[string]json.RawMessage, allowProvince b
 				return q, err
 			}
 			q.Province = s
+			q.HasProvince = true
 		}
 	}
 	if r, ok := fields["limit"]; ok {
@@ -1581,6 +1848,7 @@ func decodeStationSpatialArgs(fields map[string]json.RawMessage, allowProvince b
 			return q, err
 		}
 		q.Offset = v
+		q.HasOffset = true
 	}
 	if r, ok := fields["skip_geometry"]; ok {
 		v, err := decodeBool(r, "skip_geometry")
@@ -1593,63 +1861,90 @@ func decodeStationSpatialArgs(fields map[string]json.RawMessage, allowProvince b
 }
 
 func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
-	return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + msg}}
-}
-
-func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse {
-	return toolJSONResponseBudget(id, payload, isError, defaultMaxToolResponseBytes)
+	return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + truncateDiagnostic(msg, 256)}}
 }
 
 func toolJSONResponseBudget(id json.RawMessage, payload any, isError bool, maxBytes int) rpcResponse {
-	b, err := json.Marshal(payload)
+	// Stream inner JSON with a hard cap equal to maxBytes so oversized or escape-heavy
+	// payloads abort immediately without allocating multi-megabyte intermediate copies.
+	innerBytes, err := encodeBoundedJSON(payload, maxBytes)
 	if err != nil {
+		if errors.Is(err, errFrameBudgetExceeded) {
+			return oversizedToolFallback(id, maxBytes)
+		}
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to encode tool response"}}
 	}
+	// Trim trailing newline added by json.Encoder.Encode for clean inner JSON text.
+	innerBytes = bytes.TrimSuffix(innerBytes, []byte("\n"))
 	resp := rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: toolCallResult{
-			Content: []toolContent{{Type: "text", Text: string(b)}},
+			Content: []toolContent{{Type: "text", Text: string(innerBytes)}},
 			IsError: isError,
 		},
 	}
-	if !isError && maxBytes > 0 {
-		if envBytes, merr := json.Marshal(resp); merr == nil {
-			escapedLen := len(geodesia.EscapeJSONDisplayControls(envBytes))
-			if escapedLen > maxBytes {
-				errPayload, _ := json.Marshal(map[string]any{
-					"error": map[string]any{
-						"code":    "response_too_large",
-						"message": fmt.Sprintf("tool response exceeded the %d-byte MCP output budget; narrow the bbox or reduce limit", maxBytes),
-					},
-				})
-				return rpcResponse{
-					JSONRPC: "2.0",
-					ID:      id,
-					Result: toolCallResult{
-						Content: []toolContent{{Type: "text", Text: string(errPayload)}},
-						IsError: true,
-					},
-				}
+	if maxBytes > 0 {
+		if _, merr := encodeBoundedJSON(resp, maxBytes); merr != nil {
+			return oversizedToolFallback(id, maxBytes)
+		}
+	}
+	return resp
+}
+
+func oversizedToolFallback(id json.RawMessage, maxBytes int) rpcResponse {
+	errPayload, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"code":    "response_too_large",
+			"message": fmt.Sprintf("tool response exceeded %d-byte MCP budget; narrow bbox or reduce limit", maxBytes),
+		},
+	})
+	resp := rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: toolCallResult{
+			Content: []toolContent{{Type: "text", Text: string(errPayload)}},
+			IsError: true,
+		},
+	}
+	if maxBytes > 0 {
+		if _, err := encodeBoundedJSON(resp, maxBytes); err != nil {
+			// Compact fallback without verbose hint when tight budget cannot hold full tool error.
+			shortPayload := `{"error":{"code":"response_too_large"}}`
+			shortResp := rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result: toolCallResult{
+					Content: []toolContent{{Type: "text", Text: shortPayload}},
+					IsError: true,
+				},
+			}
+			if _, serr := encodeBoundedJSON(shortResp, maxBytes); serr == nil {
+				return shortResp
+			}
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &rpcError{Code: -32603, Message: "response exceeded output budget"},
 			}
 		}
 	}
 	return resp
 }
 
-func mapDomainError(id json.RawMessage, err error) rpcResponse {
+func mapDomainError(id json.RawMessage, err error, maxBytes int) rpcResponse {
 	var valErr *geodesia.ValidationError
 	if errors.As(err, &valErr) {
 		return invalidParamsError(id, valErr.Message)
 	}
 	var nfErr *geodesia.NotFoundError
 	if errors.As(err, &nfErr) {
-		return toolJSONResponse(id, map[string]any{
+		return toolJSONResponseBudget(id, map[string]any{
 			"error": map[string]any{
 				"code":    "not_found",
-				"message": nfErr.Message,
+				"message": truncateDiagnostic(nfErr.Message, 256),
 			},
-		}, true)
+		}, true, maxBytes)
 	}
 	var upErr *geodesia.UpstreamError
 	if errors.As(err, &upErr) {
@@ -1659,32 +1954,32 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 		}
 		errObj := map[string]any{
 			"code":    code,
-			"message": upErr.Error(),
+			"message": truncateDiagnostic(upErr.Error(), 256),
 		}
 		if upErr.StatusCode > 0 {
 			errObj["status_code"] = upErr.StatusCode
 		}
 		if upErr.RetryAfter != "" {
-			errObj["retry_after"] = upErr.RetryAfter
+			errObj["retry_after"] = truncateDiagnostic(upErr.RetryAfter, 64)
 		}
-		return toolJSONResponse(id, map[string]any{
+		return toolJSONResponseBudget(id, map[string]any{
 			"error": errObj,
-		}, true)
+		}, true, maxBytes)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return toolJSONResponse(id, map[string]any{
+		return toolJSONResponseBudget(id, map[string]any{
 			"error": map[string]any{
 				"code":    "timeout",
 				"message": "request timed out",
 			},
-		}, true)
+		}, true, maxBytes)
 	}
-	return toolJSONResponse(id, map[string]any{
+	return toolJSONResponseBudget(id, map[string]any{
 		"error": map[string]any{
 			"code":    "internal_error",
-			"message": err.Error(),
+			"message": truncateDiagnostic(err.Error(), 256),
 		},
-	}, true)
+	}, true, maxBytes)
 }
 
 func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMessage, rawParams json.RawMessage, maxResponseBytes int) rpcResponse {
@@ -1704,7 +1999,7 @@ func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMes
 				return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()}}
 			}
 		default:
-			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("invalid tools/call params: unknown field %q", k)}}
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("invalid tools/call params: unknown field %q", truncateDiagnostic(k, 64))}}
 		}
 	}
 	rawName, okName := topFields["name"]
@@ -1724,7 +2019,7 @@ func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMes
 		}
 		res, err := client.Networks(ctx)
 		if err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
@@ -1754,11 +2049,11 @@ func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMes
 		}
 		q.Network = network
 		if _, _, _, _, _, err := geodesia.ValidateStationQuery(q, true); err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		res, err := client.Stations(ctx, q, true)
 		if err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
@@ -1777,20 +2072,22 @@ func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMes
 		}
 		q.Network = geodesia.CollectionMareografos
 		if _, _, _, _, _, err := geodesia.ValidateStationQuery(q, true); err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		res, err := client.TideGauges(ctx, geodesia.TideGaugeQuery{
 			ID:           q.ID,
+			HasID:        q.HasID,
 			BBox:         q.BBox,
 			Lat:          q.Lat,
 			Lon:          q.Lon,
 			RadiusKM:     q.RadiusKM,
 			Limit:        q.Limit,
 			Offset:       q.Offset,
+			HasOffset:    q.HasOffset,
 			SkipGeometry: q.SkipGeometry,
 		})
 		if err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
@@ -1817,6 +2114,7 @@ func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMes
 				return invalidParamsError(id, err.Error())
 			}
 			q.Province = s
+			q.HasProvince = true
 		}
 		if r, ok := fields["page"]; ok {
 			v, err := decodeIntRange(r, "page", geodesia.MinPage, geodesia.MaxPage)
@@ -1833,11 +2131,11 @@ func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMes
 			q.Limit = v
 		}
 		if _, _, _, _, _, _, err := geodesia.ValidateToponymSearchQuery(q); err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		res, err := client.SearchToponyms(ctx, q)
 		if err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
@@ -1904,15 +2202,15 @@ func handleToolCall(ctx context.Context, client *geodesia.Client, id json.RawMes
 			q.Offset = v
 		}
 		if _, _, _, _, err := geodesia.ValidateNearbyToponymsQuery(q); err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		res, err := client.NearbyToponyms(ctx, q)
 		if err != nil {
-			return mapDomainError(id, err)
+			return mapDomainError(id, err, maxResponseBytes)
 		}
 		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
 	default:
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", toolName)}}
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", truncateDiagnostic(toolName, maxReflectedDiagLen))}}
 	}
 }

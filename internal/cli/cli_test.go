@@ -225,4 +225,63 @@ func TestCLICommandsAndExitCodes(t *testing.T) {
 			t.Fatalf("expected ExitUpstream (1) on stdout error, got %d", code)
 		}
 	})
+
+	t.Run("audit H02 M01 L01 L09 human wording and help defaults", func(t *testing.T) {
+		// M01: native property fallback must not label coordinates as WGS84; list column must say ORTHO_M.
+		var buf bytes.Buffer
+		lat, lon, ortho := 28.43, -16.49, 265.403
+		if err := renderStationDetailHumanContext(context.Background(), &buf, &geodesia.StationDetailResult{
+			Network: geodesia.CollectionREGENTE,
+			Station: geodesia.Station{
+				Network:            geodesia.CollectionREGENTE,
+				ID:                 "108830",
+				Name:               "La Quinta",
+				Latitude:           &lat,
+				Longitude:          &lon,
+				CoordinateSource:   "properties_fallback",
+				CoordinateCRS:      "native_properties:lat_etrs89/long_etrs89 (ETRS89/REGCAN95 untransformed)",
+				OrthometricHeightM: &ortho,
+			},
+			Attribution: geodesia.AttributionOGC,
+			License:     geodesia.LicenseName,
+		}); err != nil {
+			t.Fatalf("renderStationDetailHumanContext failed: %v", err)
+		}
+		if strings.Contains(buf.String(), "WGS84") {
+			t.Fatalf("M01: property fallback labeled as WGS84: %s", buf.String())
+		}
+		if !strings.Contains(buf.String(), "Coordinate CRS:") {
+			t.Fatalf("M01: missing Coordinate CRS provenance line: %s", buf.String())
+		}
+
+		// H02: partial empty scan must not claim "found in the requested area".
+		buf.Reset()
+		f := false
+		if err := renderNearbyToponymsHumanContext(context.Background(), &buf, &geodesia.NearbyToponymsResult{
+			Collection:   geodesia.CollectionNamedPlace,
+			Count:        0,
+			Truncated:    true,
+			ScanComplete: &f,
+			Completeness: "partial",
+			Toponyms:     []geodesia.Toponym{},
+			Attribution:  geodesia.AttributionOGC,
+		}); err != nil {
+			t.Fatalf("renderNearbyToponymsHumanContext failed: %v", err)
+		}
+		if strings.Contains(buf.String(), "found in the requested area") {
+			t.Fatalf("H02: partial empty scan made absolute area claim: %s", buf.String())
+		}
+
+		// L09 + L01: stations help documents mareografos defaults and latitude-dependent radius cap.
+		code, helpOut, _ := run("help", "stations")
+		if code != ExitOK || !strings.Contains(helpOut, "100") || !strings.Contains(helpOut, "20") || !strings.Contains(strings.ToLower(helpOut), "latitude") {
+			t.Fatalf("L09/L01: stations help missing tide-gauge defaults or latitude radius note: %s", helpOut)
+		}
+
+		// M11: tide-gauges --id ACOR1 --offset 0 rejected before I/O.
+		code, _, _ = run("tide-gauges", "--id", "ACOR1", "--offset", "0")
+		if code != ExitUsage {
+			t.Fatalf("M11: expected ExitUsage for --id with explicit --offset 0, got %d", code)
+		}
+	})
 }

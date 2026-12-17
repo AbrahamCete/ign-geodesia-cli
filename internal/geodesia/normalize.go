@@ -11,8 +11,7 @@ import (
 )
 
 const (
-	earthRadiusMeters  = 6371008.8
-	metersPerDegreeLat = 111320.0
+	earthRadiusMeters = 6371008.8
 )
 
 var (
@@ -442,50 +441,118 @@ func ParseBBoxString(raw string, maxSpanDeg float64) (BBox, error) {
 	}, maxSpanDeg)
 }
 
-func roundCoord7(v float64) float64 {
-	r := math.Round(v*1e7) / 1e7
+func floorCoord7(v float64) float64 {
+	r := math.Floor(v*1e7) / 1e7
 	if r == 0 {
 		return 0
 	}
 	return r
 }
 
-// BBoxFromPointRadiusMeters builds and validates a CRS84 bounding box around (lat, lon) with radiusM meters.
+func ceilCoord7(v float64) float64 {
+	r := math.Ceil(v*1e7) / 1e7
+	if r == 0 {
+		return 0
+	}
+	return r
+}
+
+// maxUsableRadiusMetersAtLat computes a conservative maximum radius in meters at latitude lat
+// whose outward-rounded spherical bounding box stays within maxSpanDeg in both latitude and longitude.
+func maxUsableRadiusMetersAtLat(lat, maxSpanDeg float64) float64 {
+	latRad := lat * math.Pi / 180.0
+	// Account for outward 1e-7 rounding on both sides (2e-7 deg margin).
+	halfSpanRad := ((maxSpanDeg - 2e-6) / 2.0) * math.Pi / 180.0
+	if halfSpanRad <= 0 {
+		return 0
+	}
+	sinDelta := math.Sin(halfSpanRad) * math.Cos(latRad)
+	if sinDelta > 1.0 {
+		sinDelta = 1.0
+	}
+	deltaLon := math.Asin(sinDelta)
+	deltaLat := halfSpanRad
+	delta := math.Min(deltaLon, deltaLat)
+	return delta * earthRadiusMeters
+}
+
+// BBoxFromPointRadiusMeters builds and validates a conservative spherical CRS84 bounding box around
+// (lat, lon) with radiusM meters using the same Earth radius as HaversineMeters.
 func BBoxFromPointRadiusMeters(lat, lon, radiusM, minM, maxM, maxSpanDeg float64) (BBox, error) {
+	b, _, err := bboxFromPointRadiusMetersDetailed(lat, lon, radiusM, minM, maxM, maxSpanDeg)
+	return b, err
+}
+
+func bboxFromPointRadiusMetersDetailed(lat, lon, radiusM, minM, maxM, maxSpanDeg float64) (BBox, bool, error) {
 	if err := ValidateSpainCoords(lat, lon); err != nil {
-		return BBox{}, err
+		return BBox{}, false, err
 	}
 	if math.IsNaN(radiusM) || math.IsInf(radiusM, 0) || radiusM < minM || radiusM > maxM {
-		return BBox{}, &ValidationError{Message: fmt.Sprintf("invalid radius: must be between %v and %v meters", minM, maxM)}
+		return BBox{}, false, &ValidationError{Message: fmt.Sprintf("invalid radius: must be between %v and %v meters", minM, maxM)}
 	}
-	dLat := radiusM / metersPerDegreeLat
-	cosLat := math.Cos(lat * math.Pi / 180.0)
-	if cosLat < 0.1 {
-		cosLat = 0.1
+
+	// Derive exact spherical cap envelope using earthRadiusMeters (same R as HaversineMeters),
+	// adding a tiny 1e-5 m safety margin so boundary points accepted by HaversineMeters are never excluded.
+	const degToRad = math.Pi / 180.0
+	const radToDeg = 180.0 / math.Pi
+	delta := (radiusM + 1e-5) / earthRadiusMeters
+	latRad := lat * degToRad
+	dLatDeg := delta * radToDeg
+	sinRatio := math.Sin(delta) / math.Cos(latRad)
+	if sinRatio > 1.0 {
+		sinRatio = 1.0
 	}
-	dLon := radiusM / (metersPerDegreeLat * cosLat)
+	dLonDeg := math.Asin(sinRatio) * radToDeg
+
 	b := BBox{
-		MinLon: roundCoord7(lon - dLon),
-		MinLat: roundCoord7(lat - dLat),
-		MaxLon: roundCoord7(lon + dLon),
-		MaxLat: roundCoord7(lat + dLat),
+		MinLon: floorCoord7(lon - dLonDeg),
+		MinLat: floorCoord7(lat - dLatDeg),
+		MaxLon: ceilCoord7(lon + dLonDeg),
+		MaxLat: ceilCoord7(lat + dLatDeg),
 	}
+	clipped := false
 	if b.MinLon < SpainMinLon {
 		b.MinLon = SpainMinLon
+		clipped = true
 	}
 	if b.MaxLon > SpainMaxLon {
 		b.MaxLon = SpainMaxLon
+		clipped = true
 	}
 	if b.MinLat < SpainMinLat {
 		b.MinLat = SpainMinLat
+		clipped = true
 	}
 	if b.MaxLat > SpainMaxLat {
 		b.MaxLat = SpainMaxLat
+		clipped = true
 	}
-	return ValidateWireBBox(b.FormatOGC(), maxSpanDeg)
+	wireBBox, err := ValidateWireBBox(b.FormatOGC(), maxSpanDeg)
+	if err != nil {
+		var ve *ValidationError
+		if maxSpanDeg > 0 && strings.Contains(err.Error(), "exceeds maximum safe span") {
+			localMaxM := maxUsableRadiusMetersAtLat(lat, maxSpanDeg)
+			if maxSpanDeg <= MaxToponymBBoxSpanDeg {
+				localMaxM = math.Floor(localMaxM)
+				ve = &ValidationError{
+					Message: fmt.Sprintf("%s at lat %.4f° (maximum usable radius at this latitude is %.0f m; bbox span depends on latitude)",
+						err.Error(), lat, localMaxM),
+				}
+			} else {
+				localMaxKM := math.Floor((localMaxM/1000.0)*10.0) / 10.0
+				ve = &ValidationError{
+					Message: fmt.Sprintf("%s at lat %.4f° (maximum usable radius at this latitude is %.1f km; bbox span depends on latitude)",
+						err.Error(), lat, localMaxKM),
+				}
+			}
+			return BBox{}, clipped, ve
+		}
+		return BBox{}, clipped, err
+	}
+	return wireBBox, clipped, nil
 }
 
-// HaversineMeters computes full-precision great-circle distance in meters between two WGS84 points.
+// HaversineMeters computes full-precision spherical great-circle distance in meters (R = 6,371,008.8 m).
 func HaversineMeters(lat1, lon1, lat2, lon2 float64) float64 {
 	const degToRad = math.Pi / 180.0
 	phi1 := lat1 * degToRad
@@ -507,7 +574,8 @@ func HaversineMeters(lat1, lon1, lat2, lon2 float64) float64 {
 }
 
 // ParseWKTPoint parses a WKT POINT string such as "POINT(-7.86938 43.77252)" or "POINT Z (-7.86938 43.77252 10)"
-// and returns (lat, lon, true) if valid WGS84 coordinates were extracted.
+// and returns (lat, lon, true) if valid CRS84/WGS84 coordinates were extracted and all declared
+// ordinates are valid finite numbers matching the declared dimensionality.
 func ParseWKTPoint(raw string) (lat, lon float64, ok bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -518,9 +586,14 @@ func ParseWKTPoint(raw string) (lat, lon float64, ok bool) {
 		return 0, 0, false
 	}
 	rest := strings.TrimSpace(s[len("POINT"):])
-	if strings.HasPrefix(strings.ToUpper(rest), "ZM") {
+	expectedDims := 2
+	upperRest := strings.ToUpper(rest)
+	switch {
+	case strings.HasPrefix(upperRest, "ZM"):
+		expectedDims = 4
 		rest = strings.TrimSpace(rest[2:])
-	} else if strings.HasPrefix(strings.ToUpper(rest), "Z") || strings.HasPrefix(strings.ToUpper(rest), "M") {
+	case strings.HasPrefix(upperRest, "Z") || strings.HasPrefix(upperRest, "M"):
+		expectedDims = 3
 		rest = strings.TrimSpace(rest[1:])
 	}
 	if !strings.HasPrefix(rest, "(") || !strings.HasSuffix(rest, ")") {
@@ -528,7 +601,7 @@ func ParseWKTPoint(raw string) (lat, lon float64, ok bool) {
 	}
 	inner := strings.TrimSpace(rest[1 : len(rest)-1])
 	fields := strings.Fields(inner)
-	if len(fields) < 2 || len(fields) > 4 {
+	if len(fields) != expectedDims {
 		return 0, 0, false
 	}
 	lonVal, err := ParseExactJSONFloat64([]byte(fields[0]))
@@ -539,28 +612,40 @@ func ParseWKTPoint(raw string) (lat, lon float64, ok bool) {
 	if err != nil {
 		return 0, 0, false
 	}
+	for i := 2; i < len(fields); i++ {
+		if _, err := ParseExactJSONFloat64([]byte(fields[i])); err != nil {
+			return 0, 0, false
+		}
+	}
 	if lonVal < -180 || lonVal > 180 || latVal < -90 || latVal > 90 {
 		return 0, 0, false
 	}
 	return latVal, lonVal, true
 }
 
-// checkTruncation reports honest truncation state and warning text from OGC API Features metadata.
-func checkTruncation(collection string, matched, returned *int, featureCount int, hasNextLink bool) (bool, string) {
-	if matched != nil && *matched > featureCount {
-		return true, fmt.Sprintf("results truncated on %s: showing %d of %d matched features (increase --limit up to %d or use --offset / narrow --bbox)",
-			collection, featureCount, *matched, MaxLimit)
+// evaluateOGCPageCompleteness reports offset-aware continuation state, completeness ("complete",
+// "partial", or "unknown"), and warning text for a single OGC API Features page.
+func evaluateOGCPageCompleteness(collection string, matched *int, rawCount, reqLimit, offset int, hasNextLink bool) (truncated bool, hasMore *bool, completeness string, warning string) {
+	endPos := offset + rawCount
+	if matched != nil {
+		more := endPos < *matched || hasNextLink
+		if more {
+			t := true
+			return true, &t, "partial", fmt.Sprintf("more features remain on %s: page covers offset %d..%d of %d matched features (increase --limit up to %d or use --offset / narrow --bbox)",
+				collection, offset, endPos, *matched, MaxLimit)
+		}
+		f := false
+		return false, &f, "complete", ""
 	}
 	if hasNextLink {
-		if matched == nil {
-			return true, fmt.Sprintf("results truncated on %s: upstream omitted numberMatched but advertised a rel=next continuation link beyond %d returned features", collection, featureCount)
-		}
-		return true, fmt.Sprintf("results truncated on %s: upstream advertised a rel=next continuation link beyond %d returned features", collection, featureCount)
+		t := true
+		return true, &t, "partial", fmt.Sprintf("more features remain on %s: upstream omitted numberMatched but advertised a rel=next continuation link beyond %d returned features", collection, rawCount)
 	}
-	if returned != nil && *returned > featureCount {
-		return true, fmt.Sprintf("results filtered/truncated on %s: showing %d of %d page features", collection, featureCount, *returned)
+	if reqLimit > 0 && rawCount == reqLimit {
+		return false, nil, "unknown", fmt.Sprintf("completeness unknown on %s: upstream returned a full page (%d features) without numberMatched or a rel=next link", collection, rawCount)
 	}
-	return false, ""
+	f := false
+	return false, &f, "complete", ""
 }
 
 // ValidateStationQuery validates StationQuery parameters pre-I/O and returns resolved query plan.
@@ -570,14 +655,16 @@ func ValidateStationQuery(q StationQuery, strictCanonicalNetwork bool) (network 
 		return "", nil, 0, "", QuerySummary{}, err
 	}
 
-	hasID := strings.TrimSpace(q.ID) != ""
+	hasID := q.HasID || q.ID != ""
 	hasBBox := q.BBox != nil
 	hasLat := q.Lat != nil
 	hasLon := q.Lon != nil
 	hasRad := q.RadiusKM != nil
 	hasSpatial := hasBBox || hasLat || hasLon || hasRad
+	hasProv := q.HasProvince || q.Province != ""
+	hasOff := q.HasOffset || q.Offset != 0
 
-	if hasID && (hasSpatial || strings.TrimSpace(q.Province) != "" || q.Offset != 0) {
+	if hasID && (hasSpatial || hasProv || hasOff) {
 		return "", nil, 0, "", QuerySummary{}, &ValidationError{Message: "cannot combine id lookup with spatial, province, or offset parameters"}
 	}
 	if hasID {
@@ -615,6 +702,9 @@ func ValidateStationQuery(q StationQuery, strictCanonicalNetwork bool) (network 
 		return "", nil, 0, "", QuerySummary{}, &ValidationError{Message: fmt.Sprintf("invalid offset %d: must be between 0 and %d", q.Offset, MaxOffset)}
 	}
 
+	if hasProv && strings.TrimSpace(q.Province) == "" {
+		return "", nil, 0, "", QuerySummary{}, &ValidationError{Message: "province filter must not be empty"}
+	}
 	provClean, provFold, err := ValidateProvinceFilter(q.Province)
 	if err != nil {
 		return "", nil, 0, "", QuerySummary{}, err
@@ -767,6 +857,9 @@ func ValidateToponymSearchQuery(q ToponymSearchQuery) (cleanQuery, provClean, pr
 	cleanQuery, err = ValidateToponymQuery(q.Query)
 	if err != nil {
 		return "", "", "", 0, 0, QuerySummary{}, err
+	}
+	if (q.HasProvince || q.Province != "") && strings.TrimSpace(q.Province) == "" {
+		return "", "", "", 0, 0, QuerySummary{}, &ValidationError{Message: "province filter must not be empty"}
 	}
 	provClean, provFolded, err = ValidateProvinceFilter(q.Province)
 	if err != nil {

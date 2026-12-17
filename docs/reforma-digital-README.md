@@ -14,8 +14,8 @@ externas) para Linux, macOS y Windows; consulta su `README.md` para la instalaci
 No requiere clave de API, cuenta ni navegador, no guarda estado ni ficheros y solo ejecuta consultas
 públicas de solo lectura (`GET` en OGC API Features y `POST` de búsqueda de solo lectura en el visor
 NGBE). Bloquea redirecciones fuera del mismo origen/ruta/consulta en `GET` y toda redirección en el
-`POST` de NGBE, aplica tope de 16 MiB, no reintenta ante `403`/`429`/`500`/`502`/`504` y limita los
-reintentos transitorios (`503`/red) a uno respetando `Retry-After <= 5 s`.
+`POST` de NGBE, aplica tope de 16 MiB, no reintenta ante `403`/`429`/`500`/`502`/`504` ni fallos
+permanentes de TLS/descompresión, y limita a uno los reintentos transitorios (`503`/red) con `Retry-After <= 5 s`.
 
 `ign-geodesia mcp` expone un servidor MCP por stdio estrictamente de solo lectura (`readOnlyHint: true`,
 `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true`) con cinco herramientas:
@@ -28,12 +28,14 @@ reintentos transitorios (`503`/red) a uno respetando `Retry-After <= 5 s`.
   datos **CC-BY 4.0 ign.es**. El endpoint `visualizadores.ign.es/api/NGBE` es el buscador oficial del
   visor NGBE (necesario porque `api-features.ign.es` ignora el parámetro textual `q`); el cliente nunca
   acepta predicados SQL del usuario y escapa únicamente texto validado en una plantilla fija segura.
-- **Protecciones espaciales y paginación**: limita `limit` a `1..200` (el servicio OGC trunca o agota
-  tiempo con `limit >= 1000`), valida coordenadas de entrada con aritmética racional en España/FIR
-  (`lat [26, 45.5]`, `lon [-20, 6]`, con aviso si están invertidas; `red_ergnss` incluye además estaciones
-  RAEGE en Azores) y calcula distancias Haversine exactas en búsquedas por radio.
-- **Normalización honesta**: conserva `number_matched`, `number_returned`, `total` y campos nulos sin
-  fabricar ceros, advierte ante truncado o registros sin coordenadas y falla si todos son inutilizables.
+- **Protecciones espaciales y paginación**: limita `limit` OGC a `1..200`, pagina de forma lógica y
+  continua sobre bloques de 800 filas del visor NGBE, valida coordenadas con aritmética racional en
+  España/FIR (`lat [26, 45.5]`, `lon [-20, 6]`; `red_ergnss` incluye estaciones RAEGE en Azores),
+  aplica distancias esféricas Haversine (`R = 6.371.008,8 m`) tras recopilar candidatos acotados y
+  acota el radio máximo efectivo según latitud (tope de `5°`/`0,5°`, con recorte en bordes FIR).
+- **Normalización honesta**: valida `Content-Crs` (CRS84), distingue origen de coordenadas (geometría
+  CRS84 frente a propiedades nativas ETRS89/REGCAN95 sin transformar), conserva recuentos y nulos sin
+  fabricar ceros, advierte ante registros sin coordenadas o fuera de `bbox` y falla si son inutilizables.
 - **Red y pruebas locales**: respeta `HTTP_PROXY`/`HTTPS_PROXY` hacia los orígenes oficiales.
   `IGN_GEODESIA_BASE_URL` e `IGN_NGBE_SEARCH_BASE_URL` admiten únicamente hosts loopback (`localhost`,
   `127.0.0.1`, `[::1]`) sin proxy y con marcador exclusivo loopback; si se definen vacíos fallan en

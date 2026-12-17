@@ -184,10 +184,14 @@ func renderStationsHumanContext(ctx context.Context, w io.Writer, res *geodesia.
 	fmt.Fprintf(&buf, "IGN Geodetic Network (%s) — count=%d matched=%s\n",
 		sanitizeText(res.Network), res.Count, formatIntPtr(res.NumberMatched))
 	if len(res.Stations) == 0 {
-		fmt.Fprintln(&buf, "No stations matched the query.")
+		if res.Truncated || (res.ScanComplete != nil && !*res.ScanComplete) || res.Completeness == "partial" || res.Completeness == "unknown" {
+			fmt.Fprintln(&buf, "No matching stations found on the scanned page/subset (additional upstream features may exist).")
+		} else {
+			fmt.Fprintln(&buf, "No stations matched the query.")
+		}
 	} else {
 		fmt.Fprintf(&buf, "%-10s  %-26s  %-16s  %-10s  %-10s  %s\n",
-			"ID", "NAME", "PROVINCE", "ALT_M", "DIST_KM", "COORDS (lat,lon)")
+			"ID", "NAME", "PROVINCE", "ORTHO_M", "DIST_KM", "COORDS (lat,lon)")
 		for _, st := range res.Stations {
 			fmt.Fprintf(&buf, "%-10s  %-26s  %-16s  %-10s  %-10s  %s\n",
 				truncate(fallbackDash(st.ID), 10),
@@ -238,7 +242,17 @@ func renderStationDetailHumanContext(ctx context.Context, w io.Writer, res *geod
 	} else if st.Location != "" {
 		fmt.Fprintf(&buf, "Location:            %s\n", sanitizeText(st.Location))
 	}
-	fmt.Fprintf(&buf, "Coordinates (WGS84): %s\n", formatLatLon(st.Latitude, st.Longitude))
+	switch st.CoordinateSource {
+	case "geometry_crs84":
+		fmt.Fprintf(&buf, "Coordinates (CRS84): %s\n", formatLatLon(st.Latitude, st.Longitude))
+	case "properties_fallback":
+		fmt.Fprintf(&buf, "Coordinates (native): %s\n", formatLatLon(st.Latitude, st.Longitude))
+		if st.CoordinateCRS != "" {
+			fmt.Fprintf(&buf, "Coordinate CRS:      %s\n", sanitizeText(st.CoordinateCRS))
+		}
+	default:
+		fmt.Fprintf(&buf, "Coordinates:         %s\n", formatLatLon(st.Latitude, st.Longitude))
+	}
 	fmt.Fprintf(&buf, "Orthometric height:  %s\n", formatFloatPtr(st.OrthometricHeightM, 3, " m"))
 	fmt.Fprintf(&buf, "Ellipsoidal height:  %s\n", formatFloatPtr(st.EllipsoidalHeightM, 3, " m"))
 	if st.UTMZone != nil || st.UTMX != nil || st.UTMY != nil {
@@ -269,7 +283,11 @@ func renderToponymSearchHumanContext(ctx context.Context, w io.Writer, res *geod
 	fmt.Fprintf(&buf, "IGN NGBE Toponym Search (%q) — count=%d total=%s page=%s\n",
 		sanitizeText(res.Query.Query), res.Count, formatIntPtr(res.Total), formatIntPtr(res.Page))
 	if len(res.Toponyms) == 0 {
-		fmt.Fprintln(&buf, "No NGBE place names matched the query.")
+		if res.Truncated || !res.ScanComplete {
+			fmt.Fprintln(&buf, "No NGBE place names matched on the scanned page/subset (additional upstream results may exist).")
+		} else {
+			fmt.Fprintln(&buf, "No NGBE place names matched the query.")
+		}
 	} else {
 		fmt.Fprintf(&buf, "%-10s  %-28s  %-16s  %-8s  %s\n",
 			"ID", "NAME", "PROVINCE", "NGBE", "COORDS (lat,lon)")
@@ -305,7 +323,11 @@ func renderNearbyToponymsHumanContext(ctx context.Context, w io.Writer, res *geo
 	fmt.Fprintf(&buf, "IGN NGBE Nearby Toponyms (%s) — count=%d matched=%s\n",
 		sanitizeText(res.Collection), res.Count, formatIntPtr(res.NumberMatched))
 	if len(res.Toponyms) == 0 {
-		fmt.Fprintln(&buf, "No NGBE place names found in the requested area.")
+		if res.Truncated || (res.ScanComplete != nil && !*res.ScanComplete) || res.Completeness == "partial" || res.Completeness == "unknown" {
+			fmt.Fprintln(&buf, "No NGBE place names matched on the scanned page/subset (additional upstream features may exist).")
+		} else {
+			fmt.Fprintln(&buf, "No NGBE place names found in the requested area.")
+		}
 	} else {
 		fmt.Fprintf(&buf, "%-10s  %-28s  %-18s  %-9s  %s\n",
 			"ID", "NAME", "TYPE", "DIST_M", "COORDS (lat,lon)")

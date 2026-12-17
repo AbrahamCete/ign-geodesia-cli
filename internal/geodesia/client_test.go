@@ -587,16 +587,31 @@ func TestStationsAllNetworksFilteringAndErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/collections/red_regente/items":
-			_, _ = w.Write([]byte(`{
-				"type":"FeatureCollection",
-				"numberMatched":5,
-				"numberReturned":2,
-				"links":[{"rel":"next","href":"https://api-features.ign.es/collections/red_regente/items?offset=2"}],
-				"features":[
-					{"type":"Feature","id":55901,"geometry":{"type":"Point","coordinates":[-3.7095,40.4458]},"properties":{"nombre":"IGNE","municipio":"Madrid","provincia":"Madrid","cod_provincia":28,"cod_municipio":28079,"hoja":"0559","alt_orto":714.611,"alt_elip":766.919,"x_etrs89":439830.795,"y_etrs89":4477484.219,"huso":30,"resena":"https://datos-geodesia.ign.es/Red_Geodesica/Hoja0559/055901.pdf"}},
-					{"type":"Feature","id":55902,"geometry":{"type":"Point","coordinates":[-3.68,40.42]},"properties":{"nombre":"SinProv"}}
-				]
-			}`))
+			off := r.URL.Query().Get("offset")
+			if off == "" || off == "0" {
+				_, _ = w.Write([]byte(`{
+					"type":"FeatureCollection",
+					"numberMatched":12,
+					"numberReturned":2,
+					"links":[{"rel":"next","href":"https://api-features.ign.es/collections/red_regente/items?offset=2"}],
+					"features":[
+						{"type":"Feature","id":55901,"geometry":{"type":"Point","coordinates":[-3.7095,40.4458]},"properties":{"nombre":"IGNE","municipio":"Madrid","provincia":"Madrid","cod_provincia":28,"cod_municipio":28079,"hoja":"0559","alt_orto":714.611,"alt_elip":766.919,"x_etrs89":439830.795,"y_etrs89":4477484.219,"huso":30,"resena":"https://datos-geodesia.ign.es/Red_Geodesica/Hoja0559/055901.pdf"}},
+						{"type":"Feature","id":55902,"geometry":{"type":"Point","coordinates":[-3.68,40.42]},"properties":{"nombre":"SinProv"}}
+					]
+				}`))
+			} else {
+				// Return distinct IDs per offset to simulate a large multi-page collection hitting maxCandidatePages.
+				_, _ = w.Write([]byte(`{
+					"type":"FeatureCollection",
+					"numberMatched":12,
+					"numberReturned":2,
+					"links":[{"rel":"next","href":"https://api-features.ign.es/collections/red_regente/items?offset=next"}],
+					"features":[
+						{"type":"Feature","id":"` + off + `a","geometry":{"type":"Point","coordinates":[-3.69,40.41]},"properties":{"nombre":"OtherA","provincia":"Toledo"}},
+						{"type":"Feature","id":"` + off + `b","geometry":{"type":"Point","coordinates":[-3.67,40.43]},"properties":{"nombre":"OtherB","provincia":"Toledo"}}
+					]
+				}`))
+			}
 		case "/collections/red_roi/items":
 			_, _ = w.Write([]byte(`{
 				"type":"FeatureCollection",
@@ -732,6 +747,52 @@ func TestLiveIGNGeodesia(t *testing.T) {
 		}
 		if res.Count < 1 || res.Toponyms[0].DistanceM == nil {
 			t.Fatalf("expected nearby toponyms with distances near Sol, got %+v", res)
+		}
+	})
+
+	t.Run("H01 and H02 live boundary regressions (ACOR 1km, Sol 1000m, Sol 900m limit 1)", func(t *testing.T) {
+		// H01: ACOR at 999.724m north of (43.35539, -8.398935058) within 1 km.
+		latA, lonA, radKM := 43.35539, -8.398935058, 1.0
+		stRes, err := c.Stations(ctx, StationQuery{Network: CollectionERGNSS, Lat: &latA, Lon: &lonA, RadiusKM: &radKM, Limit: 200}, true)
+		if err != nil {
+			t.Fatalf("H01 ACOR 1km live failed: %v", err)
+		}
+		foundACOR := false
+		for _, s := range stRes.Stations {
+			if s.ID == "ACOR" {
+				foundACOR = true
+				break
+			}
+		}
+		if !foundACOR {
+			t.Fatalf("H01 live regression: ACOR (999.724m) excluded from 1km radius search (got %+v)", stRes.Stations)
+		}
+
+		// H01: Sol (ID 2085074) at 999.644m north of (40.408124428, -3.70330768099996) within 1000m.
+		latS, lonS, radM := 40.408124428, -3.70330768099996, 1000.0
+		npRes, err := c.NearbyToponyms(ctx, NearbyToponymsQuery{Lat: &latS, Lon: &lonS, RadiusM: &radM, Limit: 200})
+		if err != nil {
+			t.Fatalf("H01 Sol 1000m live failed: %v", err)
+		}
+		foundSol := false
+		for _, item := range npRes.Toponyms {
+			if item.ID == "2085074" {
+				foundSol = true
+				break
+			}
+		}
+		if !foundSol {
+			t.Fatalf("H01 live regression: Sol 2085074 (999.644m) excluded from 1000m search (count=%d)", npRes.Count)
+		}
+
+		// H02: Puerta del Sol 900m with limit=1 must return nearest (~38.4m), NOT 0 matches!
+		latP, lonP, rad900 := 40.4168, -3.7038, 900.0
+		lim1Res, err := c.NearbyToponyms(ctx, NearbyToponymsQuery{Lat: &latP, Lon: &lonP, RadiusM: &rad900, Limit: 1})
+		if err != nil {
+			t.Fatalf("H02 Sol 900m limit=1 live failed: %v", err)
+		}
+		if lim1Res.Count != 1 || lim1Res.Toponyms[0].DistanceM == nil || *lim1Res.Toponyms[0].DistanceM > 100.0 {
+			t.Fatalf("H02 live regression: expected nearest Sol toponym (<100m) with limit=1, got count=%d items=%+v", lim1Res.Count, lim1Res.Toponyms)
 		}
 	})
 

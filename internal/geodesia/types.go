@@ -20,8 +20,14 @@ const (
 	// NGBESearchPath is the read-only POST search path on visualizadores.ign.es.
 	NGBESearchPath = "/api/NGBE"
 
-	// Attribution is the mandatory CC-BY 4.0 IGN Spain source attribution.
+	// Attribution is the combined CC-BY 4.0 IGN Spain source attribution.
 	Attribution = "Instituto Geográfico Nacional (IGN España) — OGC API Features (https://api-features.ign.es) & NGBE Viewer Search (https://visualizadores.ign.es/api/NGBE), CC-BY 4.0"
+
+	// AttributionOGC is the single-source CC-BY 4.0 attribution for OGC API Features responses.
+	AttributionOGC = "Instituto Geográfico Nacional (IGN España) — OGC API Features (https://api-features.ign.es), CC-BY 4.0 ign.es"
+
+	// AttributionNGBEViewer is the single-source CC-BY 4.0 attribution for NGBE Viewer Search responses.
+	AttributionNGBEViewer = "Instituto Geográfico Nacional (IGN España) — NGBE Viewer Search (https://visualizadores.ign.es/api/NGBE), CC-BY 4.0 ign.es"
 
 	// LicenseName is the upstream dataset license.
 	LicenseName = "CC-BY 4.0 ign.es"
@@ -132,34 +138,40 @@ func formatCoordDecimal(v float64) string {
 type StationQuery struct {
 	Network      string
 	ID           string
+	HasID        bool
 	BBox         *BBox
 	Lat          *float64
 	Lon          *float64
 	RadiusKM     *float64
 	Province     string
+	HasProvince  bool
 	Limit        int
 	Offset       int
+	HasOffset    bool
 	SkipGeometry bool
 }
 
 // TideGaugeQuery specifies parameters for querying IGN tide gauges (red_mareografos).
 type TideGaugeQuery struct {
 	ID           string
+	HasID        bool
 	BBox         *BBox
 	Lat          *float64
 	Lon          *float64
 	RadiusKM     *float64
 	Limit        int
 	Offset       int
+	HasOffset    bool
 	SkipGeometry bool
 }
 
 // ToponymSearchQuery specifies parameters for NGBE text search via visualizadores.ign.es/api/NGBE.
 type ToponymSearchQuery struct {
-	Query    string
-	Province string
-	Page     int
-	Limit    int
+	Query       string
+	Province    string
+	HasProvince bool
+	Page        int
+	Limit       int
 }
 
 // NearbyToponymsQuery specifies parameters for spatial NGBE lookup via api-features.ign.es/collections/namedplace.
@@ -199,6 +211,7 @@ type NetworkSummary struct {
 	Keywords    []string    `json:"keywords,omitempty"`
 	SpatialBBox [][]float64 `json:"spatial_bbox,omitempty"`
 	SpatialCRS  string      `json:"spatial_crs,omitempty"`
+	Warnings    []string    `json:"warnings,omitempty"`
 }
 
 // NetworksResult is the normalized output of GET /collections?f=json (filtered to supported collections).
@@ -206,6 +219,8 @@ type NetworksResult struct {
 	Count               int              `json:"count"`
 	Networks            []NetworkSummary `json:"networks"`
 	ExcludedCollections []string         `json:"excluded_collections"`
+	Warnings            []string         `json:"warnings,omitempty"`
+	EndpointProvenance  string           `json:"endpoint_provenance,omitempty"`
 	Attribution         string           `json:"attribution"`
 	License             string           `json:"license"`
 	LicenseURL          string           `json:"license_url"`
@@ -232,6 +247,8 @@ type Station struct {
 	InstalledAt        string   `json:"installed_at,omitempty"`
 	Latitude           *float64 `json:"latitude,omitempty"`
 	Longitude          *float64 `json:"longitude,omitempty"`
+	CoordinateSource   string   `json:"coordinate_source,omitempty"`
+	CoordinateCRS      string   `json:"coordinate_crs,omitempty"`
 	OrthometricHeightM *float64 `json:"orthometric_height_m,omitempty"`
 	EllipsoidalHeightM *float64 `json:"ellipsoidal_height_m,omitempty"`
 	UTMX               *float64 `json:"utm_x,omitempty"`
@@ -251,82 +268,103 @@ type Station struct {
 
 // StationsResult is the normalized output for geodetic station list/spatial queries.
 type StationsResult struct {
-	Network        string       `json:"network"`
-	Query          QuerySummary `json:"query"`
-	NumberMatched  *int         `json:"number_matched,omitempty"`
-	NumberReturned *int         `json:"number_returned,omitempty"`
-	Count          int          `json:"count"`
-	Truncated      bool         `json:"truncated"`
-	Stations       []Station    `json:"stations"`
-	Warnings       []string     `json:"warnings,omitempty"`
-	TimeStamp      string       `json:"timestamp,omitempty"`
-	Attribution    string       `json:"attribution"`
-	License        string       `json:"license"`
+	Network            string       `json:"network"`
+	Query              QuerySummary `json:"query"`
+	NumberMatched      *int         `json:"number_matched,omitempty"`
+	NumberReturned     *int         `json:"number_returned,omitempty"`
+	Count              int          `json:"count"`
+	Truncated          bool         `json:"truncated"`
+	HasMore            *bool        `json:"has_more,omitempty"`
+	Completeness       string       `json:"completeness,omitempty"`
+	ScanComplete       *bool        `json:"scan_complete,omitempty"`
+	Stations           []Station    `json:"stations"`
+	Warnings           []string     `json:"warnings,omitempty"`
+	TimeStamp          string       `json:"timestamp,omitempty"`
+	EndpointProvenance string       `json:"endpoint_provenance,omitempty"`
+	Attribution        string       `json:"attribution"`
+	License            string       `json:"license"`
+	LicenseURL         string       `json:"license_url"`
 }
 
 // StationDetailResult is the normalized output for an exact single-station lookup.
 type StationDetailResult struct {
-	Network     string       `json:"network"`
-	Query       QuerySummary `json:"query"`
-	Station     Station      `json:"station"`
-	Warnings    []string     `json:"warnings,omitempty"`
-	Attribution string       `json:"attribution"`
-	License     string       `json:"license"`
+	Network            string       `json:"network"`
+	Query              QuerySummary `json:"query"`
+	Station            Station      `json:"station"`
+	Warnings           []string     `json:"warnings,omitempty"`
+	EndpointProvenance string       `json:"endpoint_provenance,omitempty"`
+	Attribution        string       `json:"attribution"`
+	License            string       `json:"license"`
+	LicenseURL         string       `json:"license_url"`
 }
 
 // Toponym represents one normalized NGBE geographic place name (either from NGBE viewer search or OGC namedplace).
 type Toponym struct {
-	ID           string   `json:"id,omitempty"`
-	Name         string   `json:"name,omitempty"`
-	ExtendedName string   `json:"extended_name,omitempty"`
-	Variants     []string `json:"variants,omitempty"`
-	Category     string   `json:"category,omitempty"`
-	NGBECode     string   `json:"ngbe_code,omitempty"`
-	NGBECategory string   `json:"ngbe_category,omitempty"`
-	NameType     string   `json:"name_type,omitempty"`
-	Language     string   `json:"language,omitempty"`
-	Status       string   `json:"status,omitempty"`
-	Province     string   `json:"province,omitempty"`
-	ProvinceID   string   `json:"province_id,omitempty"`
-	INECode      string   `json:"ine_code,omitempty"`
-	MTN25Sheet   string   `json:"mtn25_sheet,omitempty"`
-	Source       string   `json:"source,omitempty"`
-	UpdatedAt    string   `json:"updated_at,omitempty"`
-	Latitude     *float64 `json:"latitude,omitempty"`
-	Longitude    *float64 `json:"longitude,omitempty"`
-	DistanceM    *float64 `json:"distance_m,omitempty"`
-	DistanceKM   *float64 `json:"distance_km,omitempty"`
-	Warnings     []string `json:"warnings,omitempty"`
+	ID               string   `json:"id,omitempty"`
+	Name             string   `json:"name,omitempty"`
+	ExtendedName     string   `json:"extended_name,omitempty"`
+	Variants         []string `json:"variants,omitempty"`
+	Category         string   `json:"category,omitempty"`
+	NGBECode         string   `json:"ngbe_code,omitempty"`
+	NGBECategory     string   `json:"ngbe_category,omitempty"`
+	NameType         string   `json:"name_type,omitempty"`
+	Language         string   `json:"language,omitempty"`
+	Status           string   `json:"status,omitempty"`
+	Province         string   `json:"province,omitempty"`
+	ProvinceID       string   `json:"province_id,omitempty"`
+	INECode          string   `json:"ine_code,omitempty"`
+	MTN25Sheet       string   `json:"mtn25_sheet,omitempty"`
+	Source           string   `json:"source,omitempty"`
+	UpdatedAt        string   `json:"updated_at,omitempty"`
+	Latitude         *float64 `json:"latitude,omitempty"`
+	Longitude        *float64 `json:"longitude,omitempty"`
+	CoordinateSource string   `json:"coordinate_source,omitempty"`
+	CoordinateCRS    string   `json:"coordinate_crs,omitempty"`
+	DistanceM        *float64 `json:"distance_m,omitempty"`
+	DistanceKM       *float64 `json:"distance_km,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
 }
 
 // ToponymSearchResult is the normalized output for NGBE text search (visualizadores.ign.es/api/NGBE).
 type ToponymSearchResult struct {
-	SourceEndpoint string       `json:"source_endpoint"`
-	Query          QuerySummary `json:"query"`
-	Total          *int         `json:"total,omitempty"`
-	Page           *int         `json:"page,omitempty"`
-	UpstreamLimit  *int         `json:"upstream_limit,omitempty"`
-	Count          int          `json:"count"`
-	Truncated      bool         `json:"truncated"`
-	Toponyms       []Toponym    `json:"toponyms"`
-	Warnings       []string     `json:"warnings,omitempty"`
-	Attribution    string       `json:"attribution"`
-	License        string       `json:"license"`
+	SourceEndpoint     string       `json:"source_endpoint"`
+	EndpointProvenance string       `json:"endpoint_provenance,omitempty"`
+	Query              QuerySummary `json:"query"`
+	Total              *int         `json:"total,omitempty"`
+	TotalScope         string       `json:"total_scope,omitempty"`
+	Page               *int         `json:"page,omitempty"`
+	UpstreamPage       *int         `json:"upstream_page,omitempty"`
+	UpstreamLimit      *int         `json:"upstream_limit,omitempty"`
+	NextPage           *int         `json:"next_page,omitempty"`
+	Count              int          `json:"count"`
+	Truncated          bool         `json:"truncated"`
+	HasMore            bool         `json:"has_more"`
+	ScanComplete       bool         `json:"scan_complete"`
+	Toponyms           []Toponym    `json:"toponyms"`
+	Warnings           []string     `json:"warnings,omitempty"`
+	Attribution        string       `json:"attribution"`
+	License            string       `json:"license"`
+	LicenseURL         string       `json:"license_url"`
 }
 
 // NearbyToponymsResult is the normalized output for spatial OGC namedplace queries.
 type NearbyToponymsResult struct {
-	Collection     string       `json:"collection"`
-	Query          QuerySummary `json:"query"`
-	NumberMatched  *int         `json:"number_matched,omitempty"`
-	NumberReturned *int         `json:"number_returned,omitempty"`
-	Count          int          `json:"count"`
-	Truncated      bool         `json:"truncated"`
-	Toponyms       []Toponym    `json:"toponyms"`
-	Warnings       []string     `json:"warnings,omitempty"`
-	TimeStamp      string       `json:"timestamp,omitempty"`
-	Attribution    string       `json:"attribution"`
-	License        string       `json:"license"`
+	Collection         string       `json:"collection"`
+	Query              QuerySummary `json:"query"`
+	NumberMatched      *int         `json:"number_matched,omitempty"`
+	NumberReturned     *int         `json:"number_returned,omitempty"`
+	Count              int          `json:"count"`
+	Truncated          bool         `json:"truncated"`
+	HasMore            *bool        `json:"has_more,omitempty"`
+	Completeness       string       `json:"completeness,omitempty"`
+	ScanComplete       *bool        `json:"scan_complete,omitempty"`
+	Toponyms           []Toponym    `json:"toponyms"`
+	Warnings           []string     `json:"warnings,omitempty"`
+	TimeStamp          string       `json:"timestamp,omitempty"`
+	EndpointProvenance string       `json:"endpoint_provenance,omitempty"`
+	Attribution        string       `json:"attribution"`
+	License            string       `json:"license"`
+	LicenseURL         string       `json:"license_url"`
 }
 
 // ValidationError signals invalid caller arguments (CLI exit 2, MCP -32602).

@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"strconv"
 	"strings"
 )
 
 const (
 	maxUpstreamJSONDepth  = 32
+	maxUpstreamJSONTokens = 250000
+	maxUpstreamObjectKeys = 2048
 	maxCollections        = 100
 	maxDecodedFeatures    = 500
 	maxNGBEPageItems      = 1000
@@ -20,6 +23,7 @@ const (
 	maxCollectionKeywords = 256
 	maxExtentBBoxes       = 64
 	maxSecondaryNetworks  = 32
+	coordDisagreementMaxM = 500.0
 )
 
 var (
@@ -73,7 +77,113 @@ var (
 		"page":  true,
 		"limit": true,
 	}
+	ergnssPropKnownKeys = map[string]bool{
+		"nombre":            true,
+		"cod_iers":          true,
+		"red_principal":     true,
+		"red_secundaria":    true,
+		"fecha_ins":         true,
+		"localizacion":      true,
+		"nombre_muni":       true,
+		"nombre_prov":       true,
+		"latitud":           true,
+		"longitud":          true,
+		"alt_orto":          true,
+		"altura_elipsoidal": true,
+		"x_UTM":             true,
+		"y_UTM":             true,
+		"huso":              true,
+		"cartX":             true,
+		"cartY":             true,
+		"cartZ":             true,
+		"resena":            true,
+		"log":               true,
+	}
+	regenteROIPropKnownKeys = map[string]bool{
+		"nombre":        true,
+		"municipio":     true,
+		"cod_municipio": true,
+		"provincia":     true,
+		"cod_provincia": true,
+		"hoja":          true,
+		"fecha_const":   true,
+		"lat_etrs89":    true,
+		"long_etrs89":   true,
+		"alt_orto":      true,
+		"alt_elip":      true,
+		"x_etrs89":      true,
+		"y_etrs89":      true,
+		"huso":          true,
+		"resena":        true,
+	}
+	rednapPropKnownKeys = map[string]bool{
+		"nombre":             true,
+		"nombre_muni":        true,
+		"nombre_prov":        true,
+		"tipo":               true,
+		"nodo":               true,
+		"linea":              true,
+		"grupo":              true,
+		"latitud_etrs89":     true,
+		"longitud_etrs89":    true,
+		"ortometrica":        true,
+		"altitud_elipsoidal": true,
+		"resena":             true,
+		"resena_linea":       true,
+	}
+	mareografosPropKnownKeys = map[string]bool{
+		"latitud_etrs89":  true,
+		"longitud_etrs89": true,
+		"resena":          true,
+		"estacion_ergnss": true,
+		"enlace_psmsl":    true,
+	}
+	namedPlacePropKnownKeys = map[string]bool{
+		"etiqueta":    true,
+		"tipo":        true,
+		"tiponombre":  true,
+		"fecha":       true,
+		"codigo_ngbe": true,
+		"fuente":      true,
+	}
+	ngbeViewerItemKnownKeys = map[string]bool{
+		"id":                       true,
+		"identificador_geografico": true,
+		"nombre_extendido":         true,
+		"nombre_variante_1":        true,
+		"nombre_variante_2":        true,
+		"nombre_variante_3":        true,
+		"nombre_alternativo_2":     true,
+		"nombre_alternativo_3":     true,
+		"codigo_ngbe":              true,
+		"codigo_ngbe_text":         true,
+		"idioma_idg":               true,
+		"estatus_idg":              true,
+		"provincias_nombre":        true,
+		"provincias_id":            true,
+		"codigo_ine":               true,
+		"hojamtn_25":               true,
+		"fuente_idg":               true,
+		"geometry":                 true,
+	}
 )
+
+func propKnownKeysForCollection(collection string) map[string]bool {
+	switch collection {
+	case CollectionERGNSS:
+		return ergnssPropKnownKeys
+	case CollectionREGENTE, CollectionROI:
+		return regenteROIPropKnownKeys
+	case CollectionREDNAP:
+		return rednapPropKnownKeys
+	case CollectionMareografos:
+		return mareografosPropKnownKeys
+	case CollectionNamedPlace:
+		return namedPlacePropKnownKeys
+	default:
+		return nil
+	}
+}
 
 type jsonContainerFrame struct {
 	kind      byte // '{' or '['
@@ -82,13 +192,14 @@ type jsonContainerFrame struct {
 }
 
 // validateUpstreamJSON performs single-pass streaming validation rejecting duplicate keys
-// at any nesting depth and enforcing maxUpstreamJSONDepth simultaneous open containers.
+// at any nesting depth and enforcing depth, object-width, and total token budgets.
 func validateUpstreamJSON(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
 	var stack []jsonContainerFrame
 	sawRoot := false
+	tokensSeen := 0
 
 	for {
 		tok, err := dec.Token()
@@ -100,6 +211,10 @@ func validateUpstreamJSON(raw []byte) error {
 		}
 		if err != nil {
 			return errors.New("malformed upstream JSON token")
+		}
+		tokensSeen++
+		if tokensSeen > maxUpstreamJSONTokens {
+			return errors.New("upstream JSON token budget exceeded")
 		}
 
 		if delim, ok := tok.(json.Delim); ok {
@@ -153,6 +268,9 @@ func validateUpstreamJSON(raw []byte) error {
 				if _, dup := top.seenKeys[key]; dup {
 					return fmt.Errorf("duplicate JSON object key at depth %d", len(stack))
 				}
+				if len(top.seenKeys) >= maxUpstreamObjectKeys {
+					return errors.New("upstream JSON object key count exceeded safety limit")
+				}
 				top.seenKeys[key] = struct{}{}
 				top.expectKey = false
 			} else {
@@ -162,8 +280,40 @@ func validateUpstreamJSON(raw []byte) error {
 	}
 }
 
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("invalid JSON object value")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		t, err := dec.Token()
+		if err != nil {
+			return errors.New("invalid JSON object value")
+		}
+		if d, isDelim := t.(json.Delim); isDelim {
+			switch d {
+			case '{', '[':
+				depth++
+				if depth > maxUpstreamJSONDepth {
+					return errors.New("upstream JSON nesting depth exceeded")
+				}
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	_ = delim
+	return nil
+}
+
 // decodeExactObject decodes a JSON object with exact case-sensitive keys, rejecting duplicate
-// keys and case-variant aliases of any known schema key.
+// keys, excessive object width, and case-variant aliases of any known schema key.
+// When knownKeys is non-nil, values for unknown extension keys are streamed past without retaining raw copies.
 func decodeExactObject(raw []byte, knownKeys map[string]bool) (map[string]json.RawMessage, error) {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -178,6 +328,7 @@ func decodeExactObject(raw []byte, knownKeys map[string]bool) (map[string]json.R
 		return nil, errors.New("expected JSON object")
 	}
 	fields := make(map[string]json.RawMessage)
+	seen := make(map[string]struct{})
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -187,15 +338,27 @@ func decodeExactObject(raw []byte, knownKeys map[string]bool) (map[string]json.R
 		if !ok {
 			return nil, errors.New("expected string object key")
 		}
-		if _, dup := fields[key]; dup {
+		if _, dup := seen[key]; dup {
 			return nil, errors.New("duplicate JSON object key")
 		}
+		if len(seen) >= maxUpstreamObjectKeys {
+			return nil, errors.New("JSON object key count exceeded safety limit")
+		}
+		seen[key] = struct{}{}
+		keep := true
 		if knownKeys != nil && !knownKeys[key] {
 			for canonical := range knownKeys {
 				if strings.EqualFold(key, canonical) {
 					return nil, fmt.Errorf("ambiguous case-variant alias for canonical field %q", canonical)
 				}
 			}
+			keep = false
+		}
+		if !keep {
+			if err := skipJSONValue(dec); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
@@ -298,7 +461,25 @@ func decodeOptionalNonNegInt(raw json.RawMessage, fieldName string) (*int, error
 	return &iv, nil
 }
 
-func detectNextLink(rawLinks json.RawMessage) (bool, error) {
+func extractCollectionIDFromHref(href string) string {
+	trimmed := strings.TrimSpace(href)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i := 0; i < len(segs)-1; i++ {
+		if segs[i] == "collections" && segs[i+1] != "" {
+			return segs[i+1]
+		}
+	}
+	return ""
+}
+
+func inspectLinks(rawLinks json.RawMessage, expectedCollection string) (hasActionableNext bool, err error) {
 	trimmed := trimJSONWhitespace(rawLinks)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return false, nil
@@ -322,13 +503,33 @@ func detectNextLink(rawLinks json.RawMessage) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if rawRel, ok := fields["rel"]; ok {
-			if rel, err := decodeStrictJSONString(rawRel); err == nil && strings.EqualFold(strings.TrimSpace(rel), "next") {
-				return true, nil
+		rawRel, hasRel := fields["rel"]
+		if !hasRel {
+			continue
+		}
+		rel, err := decodeStrictJSONString(rawRel)
+		if err != nil {
+			continue
+		}
+		relNorm := strings.TrimSpace(rel)
+		var href string
+		if rawHref, hasHref := fields["href"]; hasHref {
+			if h, herr := decodeStrictJSONString(rawHref); herr == nil {
+				href = strings.TrimSpace(h)
+			}
+		}
+		if equalFoldASCII(relNorm, "next") {
+			if href != "" {
+				hasActionableNext = true
+			}
+		}
+		if expectedCollection != "" && equalFoldASCII(relNorm, "collection") && href != "" {
+			if linkedCol := extractCollectionIDFromHref(href); linkedCol != "" && linkedCol != expectedCollection {
+				return false, fmt.Errorf("advertised contradictory collection link (expected %s)", expectedCollection)
 			}
 		}
 	}
-	return false, nil
+	return hasActionableNext, nil
 }
 
 type rawFeature struct {
@@ -346,7 +547,7 @@ type decodedFeatureCollection struct {
 	Features       []rawFeature
 }
 
-func decodeFeatureObject(raw []byte, label string) (rawFeature, error) {
+func decodeFeatureObject(raw []byte, label, collection string) (rawFeature, error) {
 	ti := trimJSONWhitespace(raw)
 	if len(ti) == 0 || ti[0] != '{' {
 		return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IGN %s is not a JSON object", label)}
@@ -363,13 +564,18 @@ func decodeFeatureObject(raw []byte, label string) (rawFeature, error) {
 	if err != nil || ft != "Feature" {
 		return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IGN %s had unexpected type (expected Feature)", label)}
 	}
+	if rawLinks, okL := ff["links"]; okL {
+		if _, lerr := inspectLinks(rawLinks, collection); lerr != nil {
+			return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IGN %s links invalid: %s", label, lerr.Error())}
+		}
+	}
 	var props map[string]json.RawMessage
 	if rawProps, okP := ff["properties"]; okP {
 		tp := trimJSONWhitespace(rawProps)
 		if len(tp) > 0 && !bytes.Equal(tp, []byte("null")) {
-			props, err = decodeExactObject(tp, nil)
+			props, err = decodeExactObject(tp, propKnownKeysForCollection(collection))
 			if err != nil {
-				return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IGN %s properties was not a valid JSON object", label)}
+				return rawFeature{}, &UpstreamError{Message: fmt.Sprintf("IGN %s properties invalid: %s", label, err.Error())}
 			}
 		}
 	}
@@ -381,14 +587,14 @@ func decodeFeatureObject(raw []byte, label string) (rawFeature, error) {
 	}, nil
 }
 
-func decodeSingleFeature(body []byte) (rawFeature, error) {
+func decodeSingleFeature(body []byte, collection string) (rawFeature, error) {
 	if err := validateUpstreamJSON(body); err != nil {
 		return rawFeature{}, &UpstreamError{Message: "IGN item response failed JSON validation: " + err.Error()}
 	}
-	return decodeFeatureObject(body, "item")
+	return decodeFeatureObject(body, "item", collection)
 }
 
-func decodeFeatureCollection(body []byte) (*decodedFeatureCollection, error) {
+func decodeFeatureCollection(body []byte, collection string) (*decodedFeatureCollection, error) {
 	if err := validateUpstreamJSON(body); err != nil {
 		return nil, &UpstreamError{Message: "IGN response failed JSON validation: " + err.Error()}
 	}
@@ -422,7 +628,7 @@ func decodeFeatureCollection(body []byte) (*decodedFeatureCollection, error) {
 	if err != nil {
 		return nil, &UpstreamError{Message: "IGN items response: " + err.Error()}
 	}
-	hasNext, err := detectNextLink(top["links"])
+	hasNext, err := inspectLinks(top["links"], collection)
 	if err != nil {
 		return nil, &UpstreamError{Message: "IGN items response links invalid: " + err.Error()}
 	}
@@ -441,10 +647,17 @@ func decodeFeatureCollection(body []byte) (*decodedFeatureCollection, error) {
 	}
 
 	features := make([]rawFeature, 0, len(rawItems))
+	seenIDs := make(map[string]struct{}, len(rawItems))
 	for i, item := range rawItems {
-		f, err := decodeFeatureObject(item, fmt.Sprintf("feature[%d]", i))
+		f, err := decodeFeatureObject(item, fmt.Sprintf("feature[%d]", i), collection)
 		if err != nil {
 			return nil, err
+		}
+		if idStr, okID := decodeFeatureID(f.ID); okID && idStr != "" {
+			if _, dup := seenIDs[idStr]; dup {
+				return nil, &UpstreamError{Message: fmt.Sprintf("IGN %s response contained duplicate feature id", collection)}
+			}
+			seenIDs[idStr] = struct{}{}
 		}
 		features = append(features, f)
 	}
@@ -471,8 +684,8 @@ func validateFeatureCollectionCounts(fc *decodedFeatureCollection, collection st
 		if matched < n {
 			return &UpstreamError{Message: fmt.Sprintf("IGN %s response numberMatched (%d) is smaller than returned feature count (%d)", collection, matched, n)}
 		}
-		if offset == 0 && limit > 0 && n == 0 && matched > 0 {
-			return &UpstreamError{Message: fmt.Sprintf("IGN %s response reported numberMatched=%d with an empty first page", collection, matched)}
+		if limit > 0 && n == 0 && offset < matched {
+			return &UpstreamError{Message: fmt.Sprintf("IGN %s response returned 0 features at offset %d despite numberMatched=%d", collection, offset, matched)}
 		}
 		if offset > 0 && n > 0 && matched-n < offset {
 			return &UpstreamError{Message: fmt.Sprintf("IGN %s response numberMatched (%d) is smaller than offset (%d) + returned features (%d)", collection, matched, offset, n)}
@@ -507,6 +720,7 @@ func decodeNetworks(body []byte) (*NetworksResult, error) {
 	}
 
 	byID := make(map[string]NetworkSummary)
+	seenColIDs := make(map[string]struct{}, len(rawItems))
 	for i, item := range rawItems {
 		ti := trimJSONWhitespace(item)
 		if len(ti) == 0 || ti[0] != '{' {
@@ -524,10 +738,14 @@ func decodeNetworks(body []byte) (*NetworksResult, error) {
 		if err != nil || strings.TrimSpace(idVal) == "" {
 			return nil, &UpstreamError{Message: fmt.Sprintf("IGN collection[%d] missing required id", i)}
 		}
-		id := strings.TrimSpace(idVal)
-		if !IsSupportedCollection(id) {
+		if _, dup := seenColIDs[idVal]; dup {
+			return nil, &UpstreamError{Message: "IGN collections response contained duplicate collection id"}
+		}
+		seenColIDs[idVal] = struct{}{}
+		if !IsSupportedCollection(idVal) {
 			continue
 		}
+		id := idVal
 
 		title, err := decodeOptionalJSONString(cf["title"], cf["title"] != nil, "title")
 		if err != nil {
@@ -578,8 +796,12 @@ func decodeNetworks(body []byte) (*NetworksResult, error) {
 
 	// Emit in canonical deterministic order matching SupportedCollections.
 	networks := make([]NetworkSummary, 0, len(byID))
+	var resWarnings []string
 	for _, id := range SupportedCollections {
 		if s, ok := byID[id]; ok {
+			for _, w := range s.Warnings {
+				resWarnings = append(resWarnings, fmt.Sprintf("%s: %s", id, w))
+			}
 			networks = append(networks, s)
 		}
 	}
@@ -592,10 +814,41 @@ func decodeNetworks(body []byte) (*NetworksResult, error) {
 		Count:               len(networks),
 		Networks:            networks,
 		ExcludedCollections: excluded,
-		Attribution:         Attribution,
+		Warnings:            resWarnings,
+		Attribution:         AttributionOGC,
 		License:             LicenseName,
 		LicenseURL:          LicenseURL,
 	}, nil
+}
+
+func isGeographicExtentCRS(crs string) bool {
+	c := strings.ToUpper(strings.TrimSpace(crs))
+	if c == "" {
+		return true // OGC API Features Core default is CRS84
+	}
+	return strings.Contains(c, "CRS84") ||
+		strings.Contains(c, "/EPSG/0/4326") || strings.Contains(c, "EPSG:4326") ||
+		strings.Contains(c, "/EPSG/0/4258") || strings.Contains(c, "EPSG:4258") ||
+		strings.Contains(c, "/EPSG/0/4937") || strings.Contains(c, "EPSG:4937")
+}
+
+func validateGeographicExtentBBox(bbox []float64) string {
+	var minLon, minLat, maxLon, maxLat float64
+	if len(bbox) == 4 {
+		minLon, minLat, maxLon, maxLat = bbox[0], bbox[1], bbox[2], bbox[3]
+	} else if len(bbox) == 6 {
+		minLon, minLat, maxLon, maxLat = bbox[0], bbox[1], bbox[3], bbox[4]
+	} else {
+		return ""
+	}
+	if minLon < -180 || minLon > 180 || maxLon < -180 || maxLon > 180 ||
+		minLat < -90 || minLat > 90 || maxLat < -90 || maxLat > 90 {
+		return "spatial extent bbox ordinates lie outside valid geographic CRS range (lon [-180,180], lat [-90,90])"
+	}
+	if minLat > maxLat {
+		return "spatial extent bbox has min_lat greater than max_lat"
+	}
+	return ""
 }
 
 func decodeCollectionExtent(raw []byte, colIdx int, summary *NetworkSummary) error {
@@ -639,6 +892,11 @@ func decodeCollectionExtent(raw []byte, colIdx int, summary *NetworkSummary) err
 							}
 							bbox[oi] = v
 						}
+						if isGeographicExtentCRS(summary.SpatialCRS) {
+							if warn := validateGeographicExtentBBox(bbox); warn != "" {
+								summary.Warnings = append(summary.Warnings, warn)
+							}
+						}
 						summary.SpatialBBox = append(summary.SpatialBBox, bbox)
 					}
 				}
@@ -648,22 +906,25 @@ func decodeCollectionExtent(raw []byte, colIdx int, summary *NetworkSummary) err
 	return nil
 }
 
-func decodeFeatureID(raw json.RawMessage) string {
+// decodeFeatureID extracts an exact feature identifier without silently trimming string whitespace.
+// Returns ("", true) when absent/null, (id, true) for exact string or integral number,
+// and ("", false) when the JSON value has an unexpected type (object/array/bool/non-integer).
+func decodeFeatureID(raw json.RawMessage) (string, bool) {
 	t := trimJSONWhitespace(raw)
 	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
-		return ""
+		return "", true
 	}
 	if t[0] == '"' {
 		var s string
 		if err := json.Unmarshal(t, &s); err == nil {
-			return strings.TrimSpace(s)
+			return s, true
 		}
-		return ""
+		return "", false
 	}
 	if v, err := ParseExactJSONInt64(t); err == nil {
-		return strconv.FormatInt(v, 10)
+		return strconv.FormatInt(v, 10), true
 	}
-	return ""
+	return "", false
 }
 
 func propInt(props map[string]json.RawMessage, key string, warnings *[]string) *int {
@@ -798,6 +1059,11 @@ func extractPointCoords(rawGeom json.RawMessage) (lat, lon *float64, err error) 
 	if err != nil {
 		return nil, nil, errors.New("GeoJSON Point latitude is not a valid number")
 	}
+	for i := 2; i < len(ords); i++ {
+		if _, err := ParseExactJSONFloat64(trimJSONWhitespace(ords[i])); err != nil {
+			return nil, nil, fmt.Errorf("GeoJSON Point ordinate[%d] is not a valid number", i)
+		}
+	}
 	if lonVal < -180 || lonVal > 180 || latVal < -90 || latVal > 90 {
 		return nil, nil, fmt.Errorf("GeoJSON Point [%v, %v] out of WGS84 bounds", lonVal, latVal)
 	}
@@ -823,6 +1089,48 @@ func checkStationLocation(network string, lat, lon *float64, warnings *[]string)
 	*warnings = append(*warnings, "station coordinates lie outside expected Spain/FIR bounds")
 }
 
+func checkToponymLocation(lat, lon *float64, warnings *[]string) {
+	if lat == nil || lon == nil {
+		return
+	}
+	la, lo := *lat, *lon
+	if la >= SpainMinLat && la <= SpainMaxLat && lo >= SpainMinLon && lo <= SpainMaxLon {
+		return
+	}
+	if lo >= SpainMinLat && lo <= SpainMaxLat && la >= SpainMinLon && la <= SpainMaxLon {
+		*warnings = append(*warnings, "toponym coordinates lie outside Spain bounds and appear lat/lon-swapped; preserved without auto-swapping")
+		return
+	}
+	*warnings = append(*warnings, "toponym coordinates lie outside expected Spain/FIR bounds")
+}
+
+func checkStationUTM(st *Station, warnings *[]string) {
+	if st.UTMZone != nil && (*st.UTMZone < 1 || *st.UTMZone > 60) {
+		*warnings = append(*warnings, fmt.Sprintf("station UTM zone %d is outside valid range 1..60", *st.UTMZone))
+	}
+	if (st.UTMX != nil && (*st.UTMX <= 0 || *st.UTMX >= 1000000)) ||
+		(st.UTMY != nil && (*st.UTMY < 0 || *st.UTMY > 10000000)) {
+		*warnings = append(*warnings, "station UTM coordinates (X/Y) lie outside valid UTM range")
+	}
+	hasX, hasY, hasZ := st.UTMX != nil, st.UTMY != nil, st.UTMZone != nil
+	if (hasX != hasY) || ((hasX || hasY) && !hasZ) {
+		*warnings = append(*warnings, "station UTM metadata is incomplete (expected coherent X, Y, and zone)")
+	}
+}
+
+func nativePropertyCRSLabel(network string) string {
+	switch network {
+	case CollectionERGNSS:
+		return "native_properties:latitud/longitud (datum unspecified, untransformed)"
+	case CollectionREGENTE, CollectionROI:
+		return "native_properties:lat_etrs89/long_etrs89 (ETRS89/REGCAN95 untransformed)"
+	case CollectionREDNAP, CollectionMareografos:
+		return "native_properties:latitud_etrs89/longitud_etrs89 (ETRS89/REGCAN95 untransformed)"
+	default:
+		return "native_properties (untransformed)"
+	}
+}
+
 func normalizeStationFeature(network string, f rawFeature) Station {
 	var warnings []string
 	props := f.Properties
@@ -836,9 +1144,14 @@ func normalizeStationFeature(network string, f rawFeature) Station {
 		warnings = append(warnings, "geometry coordinates unusable: "+gErr.Error())
 	}
 
+	featID, okID := decodeFeatureID(f.ID)
+	if !okID {
+		warnings = append(warnings, "feature id had unexpected JSON type; omitted")
+	}
+
 	st := Station{
 		Network: network,
-		ID:      decodeFeatureID(f.ID),
+		ID:      featID,
 	}
 
 	var propLat, propLon *float64
@@ -905,21 +1218,43 @@ func normalizeStationFeature(network string, f rawFeature) Station {
 		st.PSMSLURL = propString(props, "enlace_psmsl", &warnings)
 	}
 
-	// Prefer geometry CRS84 coordinates when available; fall back to validated ETRS89/WGS84 properties
-	// (such as when skipGeometry=true was requested).
+	if (propLat != nil) != (propLon != nil) {
+		warnings = append(warnings, "native property coordinates incomplete (missing latitude or longitude)")
+	}
+
+	// Prefer geometry CRS84 coordinates when available; fall back to validated native properties
+	// (such as when skipGeometry=true was requested) while honestly recording provenance.
 	if gLat != nil && gLon != nil {
 		st.Latitude = gLat
 		st.Longitude = gLon
+		st.CoordinateSource = "geometry_crs84"
+		st.CoordinateCRS = "OGC:CRS84"
+		if propLat != nil && propLon != nil && *propLat >= -90 && *propLat <= 90 && *propLon >= -180 && *propLon <= 180 {
+			diffM := HaversineMeters(*gLat, *gLon, *propLat, *propLon)
+			if diffM > coordDisagreementMaxM {
+				warnings = append(warnings, fmt.Sprintf("geometry coordinates and native property coordinates disagree by %.1f m; using geometry CRS84 coordinates", diffM))
+			}
+		}
 	} else if propLat != nil && propLon != nil {
 		if *propLat >= -90 && *propLat <= 90 && *propLon >= -180 && *propLon <= 180 {
 			st.Latitude = propLat
 			st.Longitude = propLon
+			st.CoordinateSource = "properties_fallback"
+			st.CoordinateCRS = nativePropertyCRSLabel(network)
+			warnings = append(warnings, "coordinates taken from native properties fallback without datum transformation")
 		} else {
-			warnings = append(warnings, "property coordinates out of WGS84 bounds; omitted")
+			warnings = append(warnings, "property coordinates out of geographic bounds; omitted")
 		}
+	} else {
+		warnings = append(warnings, "station is missing usable coordinates")
+	}
+
+	if strings.TrimSpace(st.ID) == "" && strings.TrimSpace(st.Name) == "" {
+		warnings = append(warnings, "station record is missing usable identity (id and name)")
 	}
 
 	checkStationLocation(network, st.Latitude, st.Longitude, &warnings)
+	checkStationUTM(&st, &warnings)
 	st.Warnings = warnings
 	return st
 }
@@ -937,8 +1272,13 @@ func normalizeNamedPlaceFeature(f rawFeature) Toponym {
 		warnings = append(warnings, "geometry coordinates unusable: "+gErr.Error())
 	}
 
+	featID, okID := decodeFeatureID(f.ID)
+	if !okID {
+		warnings = append(warnings, "feature id had unexpected JSON type; omitted")
+	}
+
 	t := Toponym{
-		ID:        decodeFeatureID(f.ID),
+		ID:        featID,
 		Name:      propString(props, "etiqueta", &warnings),
 		Category:  propString(props, "tipo", &warnings),
 		NameType:  propString(props, "tiponombre", &warnings),
@@ -947,8 +1287,18 @@ func normalizeNamedPlaceFeature(f rawFeature) Toponym {
 		Source:    propString(props, "fuente", &warnings),
 		Latitude:  lat,
 		Longitude: lon,
-		Warnings:  warnings,
 	}
+	if lat != nil && lon != nil {
+		t.CoordinateSource = "geometry_crs84"
+		t.CoordinateCRS = "OGC:CRS84"
+		checkToponymLocation(lat, lon, &warnings)
+	} else if gErr == nil {
+		warnings = append(warnings, "toponym is missing geometry coordinates")
+	}
+	if strings.TrimSpace(t.ID) == "" && strings.TrimSpace(t.Name) == "" {
+		warnings = append(warnings, "toponym record is missing usable identity (id and name)")
+	}
+	t.Warnings = warnings
 	return t
 }
 
@@ -959,7 +1309,7 @@ type decodedNGBESearch struct {
 	Items []Toponym
 }
 
-func decodeNGBESearchResponse(body []byte) (*decodedNGBESearch, error) {
+func decodeNGBESearchResponse(body []byte, requestedPage int) (*decodedNGBESearch, error) {
 	if err := validateUpstreamJSON(body); err != nil {
 		return nil, &UpstreamError{Message: "IGN NGBE search response failed JSON validation: " + err.Error()}
 	}
@@ -996,21 +1346,59 @@ func decodeNGBESearchResponse(body []byte) (*decodedNGBESearch, error) {
 		return nil, &UpstreamError{Message: "IGN NGBE search response had invalid data array"}
 	}
 
-	if total != nil && *total < len(rawItems) {
-		return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response total (%d) is smaller than returned data length (%d)", *total, len(rawItems))}
+	if page != nil {
+		if *page < 1 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response reported invalid page %d (expected >= 1)", *page)}
+		}
+		if requestedPage > 0 && *page != requestedPage {
+			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response returned page %d for requested page %d", *page, requestedPage)}
+		}
+	}
+	if limit != nil {
+		if *limit < 1 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response reported invalid limit %d (expected >= 1)", *limit)}
+		}
+		if len(rawItems) > *limit {
+			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response returned %d rows exceeding reported page limit %d", len(rawItems), *limit)}
+		}
+	}
+	if total != nil {
+		if *total < len(rawItems) {
+			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response total (%d) is smaller than returned data length (%d)", *total, len(rawItems))}
+		}
+		if requestedPage == 1 && len(rawItems) == 0 && *total > 0 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response returned empty first page despite total=%d", *total)}
+		}
+		if limit != nil && requestedPage > 0 {
+			pageStart := (requestedPage - 1) * (*limit)
+			if len(rawItems) > 0 && pageStart+len(rawItems) > *total {
+				return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response page %d rows (%d..%d) exceed reported total (%d)", requestedPage, pageStart, pageStart+len(rawItems), *total)}
+			}
+			if len(rawItems) == 0 && pageStart < *total {
+				return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search response returned 0 rows on page %d despite total=%d", requestedPage, *total)}
+			}
+		}
 	}
 
 	items := make([]Toponym, 0, len(rawItems))
+	usableCount := 0
 	for i, raw := range rawItems {
 		ti := trimJSONWhitespace(raw)
 		if len(ti) == 0 || ti[0] != '{' {
 			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search item[%d] is not a JSON object", i)}
 		}
-		obj, err := decodeExactObject(ti, nil)
+		obj, err := decodeExactObject(ti, ngbeViewerItemKnownKeys)
 		if err != nil {
 			return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search item[%d] had invalid JSON structure: %s", i, err.Error())}
 		}
-		items = append(items, normalizeNGBESearchItem(obj))
+		norm := normalizeNGBESearchItem(obj)
+		if strings.TrimSpace(norm.ID) != "" || strings.TrimSpace(norm.Name) != "" {
+			usableCount++
+		}
+		items = append(items, norm)
+	}
+	if len(items) > 0 && usableCount == 0 {
+		return nil, &UpstreamError{Message: fmt.Sprintf("IGN NGBE search returned %d unusable item(s) missing both id and name", len(items))}
 	}
 
 	return &decodedNGBESearch{
@@ -1032,16 +1420,19 @@ func normalizeNGBESearchItem(obj map[string]json.RawMessage) Toponym {
 	}
 
 	var latPtr, lonPtr *float64
+	hadGeomWarn := false
 	if rawGeom, ok := obj["geometry"]; ok {
 		tg := trimJSONWhitespace(rawGeom)
 		if len(tg) > 0 && !bytes.Equal(tg, []byte("null")) {
 			wkt, err := decodeStrictJSONString(tg)
 			if err != nil {
 				warnings = append(warnings, "geometry WKT field was not a string")
+				hadGeomWarn = true
 			} else if strings.TrimSpace(wkt) != "" {
 				lat, lon, ok := ParseWKTPoint(wkt)
 				if !ok {
 					warnings = append(warnings, "geometry WKT POINT could not be parsed; coordinates omitted")
+					hadGeomWarn = true
 				} else {
 					latPtr = &lat
 					lonPtr = &lon
@@ -1050,8 +1441,13 @@ func normalizeNGBESearchItem(obj map[string]json.RawMessage) Toponym {
 		}
 	}
 
-	return Toponym{
-		ID:           decodeFeatureID(obj["id"]),
+	itemID, okID := decodeFeatureID(obj["id"])
+	if !okID {
+		warnings = append(warnings, "item id had unexpected JSON type; omitted")
+	}
+
+	t := Toponym{
+		ID:           itemID,
 		Name:         propString(obj, "identificador_geografico", &warnings),
 		ExtendedName: propString(obj, "nombre_extendido", &warnings),
 		Variants:     variants,
@@ -1066,6 +1462,17 @@ func normalizeNGBESearchItem(obj map[string]json.RawMessage) Toponym {
 		Source:       propString(obj, "fuente_idg", &warnings),
 		Latitude:     latPtr,
 		Longitude:    lonPtr,
-		Warnings:     warnings,
 	}
+	if latPtr != nil && lonPtr != nil {
+		t.CoordinateSource = "viewer_wkt"
+		t.CoordinateCRS = "OGC:CRS84"
+		checkToponymLocation(latPtr, lonPtr, &warnings)
+	} else if !hadGeomWarn {
+		warnings = append(warnings, "toponym is missing geometry coordinates")
+	}
+	if strings.TrimSpace(t.ID) == "" && strings.TrimSpace(t.Name) == "" {
+		warnings = append(warnings, "toponym record is missing usable identity (id and name)")
+	}
+	t.Warnings = warnings
+	return t
 }

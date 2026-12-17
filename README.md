@@ -19,10 +19,11 @@ Standalone, zero-dependency Go CLI and strictly read-only stdio MCP server for S
 
 ## Known Upstream Limits & Honest Normalization
 
-- **OGC page cap (`1..200`)**: `api-features.ign.es` truncates or times out when `limit >= 1000`. All OGC queries enforce `limit` between `1` and `200`, preserve `number_matched` / `number_returned` honestly (never fabricating `0` for omitted fields), and emit explicit `truncated` / `warnings` metadata.
-- **Coordinate validation**: User `--lat`/`--lon` and `--bbox` inputs are validated using exact rational arithmetic against Spain/FIR bounds (`lat [26.0, 45.5]`, `lon [-20.0, 6.0]`) with an explicit swapped lat/lon hint. National `red_ergnss` listings preserve legitimate Azores RAEGE stations without false location warnings.
-- **Geometry handling**: `--skip-geometry` passes `skipGeometry=true` on geodetic station queries and falls back cleanly to upstream ETRS89/WGS84 property coordinates. `toponyms-near` never sets `skipGeometry=true` because `namedplace` stores coordinates exclusively in GeoJSON geometry.
-- **Distance & filtering**: Point+radius queries compute full-precision WGS84 Haversine distances and sort ascending. Records missing required coordinates or province metadata are never silently dropped without warnings (and fail with exit `1` if every returned record is unusable).
+- **OGC page cap (`1..200`) & completeness**: `api-features.ign.es` truncates or times out when `limit >= 1000`. All OGC queries enforce `limit` between `1` and `200`, preserve `number_matched` / `number_returned` honestly (never fabricating `0` or copying counts onto single-item lookups), and separate `has_more`, `completeness` (`complete`/`partial`/`unknown`), and `scan_complete` metadata.
+- **Logical NGBE viewer pagination**: `POST https://visualizadores.ign.es/api/NGBE` returns up to 800 rows per upstream page. `toponyms` and `ign_search_toponyms` implement continuous logical windows (`--page` / `--limit`) across upstream viewer pages so rows are never skipped or duplicated, and separate local province filtering from upstream continuation.
+- **Coordinate validation & radius envelope**: User `--lat`/`--lon` and `--bbox` inputs are validated using exact rational arithmetic against Spain/FIR bounds (`lat [26.0, 45.5]`, `lon [-20.0, 6.0]`) with an explicit swapped lat/lon hint. Point+radius searches derive a conservative outward-rounded spherical envelope (`R = 6,371,008.8 m`), clip at Spain/FIR edges with a warning, and enforce latitude-dependent effective maximum radii due to the `5.0°` (stations) and `0.5°` (toponyms) bbox span ceilings (reporting the local usable maximum on error). National `red_ergnss` listings preserve legitimate Azores RAEGE stations without false location warnings.
+- **Geometry & coordinate provenance**: Responses validate `Content-Crs` (requiring OGC CRS84) and record `coordinate_source` (`geometry_crs84`, `properties_fallback`, or `viewer_wkt`) and `coordinate_crs`. `--skip-geometry` passes `skipGeometry=true` on geodetic station queries and falls back to untransformed native property coordinates (ETRS89/REGCAN95) with an explicit provenance warning. Orthometric and ellipsoidal heights are kept distinct. `toponyms-near` never sets `skipGeometry=true` because `namedplace` stores coordinates exclusively in GeoJSON geometry.
+- **Distance ranking, filtering & attribution**: Point+radius and province-filtered queries gather bounded candidate pages (`limit=200`, up to 5 pages / 1,000 raw features), compute full-precision spherical Haversine distances (`R = 6,371,008.8 m`), sort by unrounded meters, and apply `--limit`/`--offset` afterward. Out-of-bbox points, unusable empty pages, and missing coordinate/province records are warned or failed explicitly. Single-source CC-BY 4.0 attribution, `license_url`, and `endpoint_provenance` (`official` vs `loopback_override`) are emitted consistently.
 
 ## Installation
 
@@ -95,10 +96,12 @@ Configure in any local MCP client:
 All 5 tools are strictly read-only (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true`):
 
 - `ign_list_networks` — Lists the 6 supported IGN geodetic and NGBE collections.
-- `ign_geodetic_stations` — Queries `red_ergnss`, `red_regente`, `red_roi`, `red_nap`, or `red_mareografos` by exact `id`, `bbox`, `lat`+`lon`+`radius_km`, or bounded page (`limit <= 200`).
-- `ign_tide_gauges` — Lists or looks up IGN tide gauges (`red_mareografos`).
-- `ign_search_toponyms` — Searches NGBE place names by text via `POST https://visualizadores.ign.es/api/NGBE`.
+- `ign_geodetic_stations` — Queries `red_ergnss`, `red_regente`, `red_roi`, `red_nap`, or `red_mareografos` by exact `id`, `bbox`, `lat`+`lon`+`radius_km`, or bounded page (`limit <= 200`; defaults `limit=50`/`radius_km=25`, or `limit=20`/`radius_km=100` for `red_mareografos`).
+- `ign_tide_gauges` — Lists or looks up IGN tide gauges (`red_mareografos`, defaults `limit=20`/`radius_km=100`).
+- `ign_search_toponyms` — Searches NGBE place names by text via `POST https://visualizadores.ign.es/api/NGBE` with continuous logical pagination across 800-row upstream pages.
 - `ign_nearby_toponyms` — Queries `namedplace` spatially by `lat`+`lon`+`radius_m` or `bbox`.
+
+MCP stdio transport enforces a 2 MiB inbound and outbound per-frame wire cap, an 8 MiB aggregate output queue cap, active request-ID reservation through write completion (`id: null` on collision), and bounded EOF draining with correlated timeout/nonzero exit on incomplete drain.
 
 ## Network, Proxy & Environment Variables
 
@@ -106,7 +109,7 @@ All 5 tools are strictly read-only (`readOnlyHint: true`, `destructiveHint: fals
 - **Local test overrides**:
   - `IGN_GEODESIA_BASE_URL`: Overrides `https://api-features.ign.es`. Restricted strictly to ASCII `localhost`, `127.0.0.1`, or `[::1]` (no userinfo, query, or fragment), disables HTTP proxies (`Proxy: nil`), and uses a loopback-only dialer. Setting an empty or whitespace value fails closed with exit code `2`. When set without `IGN_NGBE_SEARCH_BASE_URL`, NGBE search also routes to this loopback server so local tests never hit the live internet.
   - `IGN_NGBE_SEARCH_BASE_URL`: Independently overrides `https://visualizadores.ign.es` with the same strict loopback-only fail-closed policy.
-- **HTTP hardening**: Enforces a 16 MiB decompressed body cap, strict same-origin/path/query redirect guard on OGC `GET` requests, blocks all redirects on NGBE `POST` requests, never retries `403`/`429`/`404`/`500`/`502`/`504`, and performs at most one bounded retry on `503`/transient network errors respecting `Retry-After <= 5s`.
+- **HTTP hardening**: Enforces a 16 MiB decompressed body cap, strict same-origin/escaped-path/raw-query redirect guard on OGC `GET` requests, blocks all redirects on NGBE `POST` requests, never retries `403`/`429`/`404`/`500`/`502`/`504` or permanent TLS/decompression failures, and performs at most one bounded retry on `503`/transient network errors respecting strict ASCII OWS `Retry-After <= 5s`.
 - **Live tests**: Run `IGN_GEODESIA_LIVE=1 go test -v -count=1 -run TestLive ./...` to verify against the live IGN endpoints.
 
 ## License

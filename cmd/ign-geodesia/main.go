@@ -56,14 +56,14 @@ func main() {
 	if rawEnvURL, ok := os.LookupEnv("IGN_GEODESIA_BASE_URL"); ok {
 		validated, err := geodesia.ValidateLoopbackBaseURL("IGN_GEODESIA_BASE_URL", rawEnvURL)
 		if err != nil {
-			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
+			os.Exit(cli.WriteErrorContext(ctx, os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
 		}
 		opts = append(opts, geodesia.WithBaseURL(validated))
 	}
 	if rawNGBEURL, ok := os.LookupEnv("IGN_NGBE_SEARCH_BASE_URL"); ok {
 		validated, err := geodesia.ValidateLoopbackBaseURL("IGN_NGBE_SEARCH_BASE_URL", rawNGBEURL)
 		if err != nil {
-			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
+			os.Exit(cli.WriteErrorContext(ctx, os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
 		}
 		opts = append(opts, geodesia.WithNGBESearchBaseURL(validated))
 	}

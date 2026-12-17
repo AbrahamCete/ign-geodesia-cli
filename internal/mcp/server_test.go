@@ -26,6 +26,8 @@ func newMockMCPServer(t *testing.T, hits *atomic.Int32) *httptest.Server {
 			_, _ = w.Write([]byte(`{"collections":[{"id":"red_ergnss","title":"ERGNSS\u009b\u202e"},{"id":"red_mareografos","title":"Mareógrafos"},{"id":"namedplace","title":"Topónimos"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/collections/red_ergnss/items/ACOR":
 			_, _ = w.Write([]byte(`{"type":"Feature","id":"ACOR","geometry":{"type":"Point","coordinates":[-8.398935,43.364381]},"properties":{"nombre":"A Coruña","nombre_prov":"A Coruña"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/red_ergnss/items":
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"ACOR","geometry":null,"properties":{"nombre":"A Coruña","nombre_prov":"A Coruña","latitud":43.364381,"longitud":-8.398935}}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/collections/red_mareografos/items":
 			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"ACOR1","geometry":{"type":"Point","coordinates":[-8.398887,43.364347]},"properties":{"latitud_etrs89":43.364347,"longitud_etrs89":-8.398887}}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/collections/namedplace/items":
@@ -231,15 +233,16 @@ func TestMCPCancellationVsTimeoutAndDuplicateInflightID(t *testing.T) {
 	sawDupErr := false
 	sawTimeout20 := false
 	for _, m := range msgs {
-		id, _ := m["id"].(float64)
-		if id == 10 {
-			if e, ok := m["error"].(map[string]any); ok && strings.Contains(e["message"].(string), "duplicate in-flight") {
+		if m["id"] == nil {
+			if e, ok := m["error"].(map[string]any); ok && strings.Contains(e["message"].(string), "duplicate active") {
 				sawDupErr = true
-			} else {
-				t.Fatalf("expected only duplicate-id error for canceled id=10, got %+v", m)
 			}
 		}
-		if id == 20 {
+		id, hasNumID := m["id"].(float64)
+		if hasNumID && id == 10 {
+			t.Fatalf("expected no response reusing canceled/colliding id=10, got %+v", m)
+		}
+		if hasNumID && id == 20 {
 			res, ok := m["result"].(map[string]any)
 			if !ok || res["isError"] != true {
 				t.Fatalf("expected isError=true timeout for id=20, got %+v", m)
@@ -252,7 +255,7 @@ func TestMCPCancellationVsTimeoutAndDuplicateInflightID(t *testing.T) {
 		}
 	}
 	if !sawDupErr {
-		t.Fatalf("did not observe duplicate in-flight error for id=10: %s", outBuf.String())
+		t.Fatalf("did not observe duplicate active-id error with id:null: %s", outBuf.String())
 	}
 	if !sawTimeout20 {
 		t.Fatalf("did not observe explicit timeout reply for id=20: %s", outBuf.String())
@@ -267,10 +270,19 @@ func TestMCPResponseBudgetEnforced(t *testing.T) {
 	var out bytes.Buffer
 	client := geodesia.NewClient(geodesia.WithBaseURL(srv.URL), geodesia.WithRetryDelay(0))
 	opts := defaultServeOptions()
-	opts.maxToolResponseBytes = 128
+	opts.maxToolResponseBytes = 256
 
 	if err := serveStdio(context.Background(), client, "0.1.0", strings.NewReader(input), &out, opts); err != nil {
 		t.Fatalf("serveStdio failed: %v", err)
+	}
+	rawLines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(rawLines) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(rawLines))
+	}
+	for i, line := range rawLines {
+		if len(line)+1 > opts.maxToolResponseBytes {
+			t.Fatalf("line[%d] wire length %d bytes exceeded budget %d", i, len(line)+1, opts.maxToolResponseBytes)
+		}
 	}
 	msgs := decodeLines(t, out.String())
 	res := msgs[1]["result"].(map[string]any)
@@ -284,7 +296,22 @@ func TestMCPResponseBudgetEnforced(t *testing.T) {
 }
 
 func TestMCPProtocolErrorsAndAdditionalToolPaths(t *testing.T) {
-	srv := newMockMCPServer(t, nil)
+	var sawSkipGeom atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/red_ergnss/items":
+			if r.URL.Query().Get("skipGeometry") == "true" && r.URL.Query().Get("bbox") != "" {
+				sawSkipGeom.Store(true)
+			}
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"ACOR","geometry":null,"properties":{"nombre":"A Coruña","nombre_prov":"A Coruña","latitud":43.364381,"longitud":-8.398935}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/red_mareografos/items":
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"ACOR1","geometry":{"type":"Point","coordinates":[-8.398887,43.364347]},"properties":{"latitud_etrs89":43.364347,"longitud_etrs89":-8.398887}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/collections/namedplace/items":
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":"2085074","geometry":{"type":"Point","coordinates":[-3.703308,40.417114]},"properties":{"etiqueta":"Sol","tipo":"Barrio"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
 	defer srv.Close()
 
 	input := strings.Join([]string{
@@ -310,14 +337,55 @@ func TestMCPProtocolErrorsAndAdditionalToolPaths(t *testing.T) {
 	if len(msgs) != 11 {
 		t.Fatalf("expected 11 responses, got %d", len(msgs))
 	}
-	for _, idx := range []int{0, 1, 2, 3, 4, 6, 7} {
-		if msgs[idx]["error"] == nil {
-			t.Errorf("msg[%d] expected JSON-RPC error, got %+v", idx, msgs[idx])
+
+	byID := make(map[int]map[string]any)
+	nullErrCount := 0
+	for _, m := range msgs {
+		if m["id"] == nil {
+			if m["error"] == nil {
+				t.Errorf("null-id message missing error: %+v", m)
+			}
+			nullErrCount++
+			continue
+		}
+		if idf, ok := m["id"].(float64); ok {
+			byID[int(idf)] = m
 		}
 	}
-	for _, idx := range []int{5, 8, 9, 10} {
-		if msgs[idx]["error"] != nil {
-			t.Errorf("msg[%d] unexpected error: %+v", idx, msgs[idx])
+	if nullErrCount != 3 {
+		t.Fatalf("expected 3 null-id RPC errors (parse, non-object, jsonrpc 1.0), got %d", nullErrCount)
+	}
+	for _, errID := range []int{2, 3, 5, 6} {
+		if m, ok := byID[errID]; !ok || m["error"] == nil {
+			t.Errorf("id=%d expected JSON-RPC error, got %+v", errID, m)
 		}
+	}
+	if m, ok := byID[4]; !ok || m["result"] == nil {
+		t.Fatalf("id=4 initialize expected result, got %+v", m)
+	}
+	// L11: Assert by ID, tool-level success (isError != true), expected query params, and normalized payload!
+	for _, okID := range []int{7, 8, 9} {
+		m, ok := byID[okID]
+		if !ok {
+			t.Fatalf("missing response for id=%d", okID)
+		}
+		if m["error"] != nil {
+			t.Fatalf("id=%d unexpected RPC error: %+v", okID, m["error"])
+		}
+		res, ok := m["result"].(map[string]any)
+		if !ok || res["isError"] == true {
+			t.Fatalf("L11: id=%d expected tool success (isError!=true), got %+v", okID, res)
+		}
+		text := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(text), &payload); err != nil {
+			t.Fatalf("id=%d invalid tool JSON text: %v", okID, err)
+		}
+		if payload["count"] != float64(1) {
+			t.Fatalf("id=%d expected count=1, got %+v", okID, payload)
+		}
+	}
+	if !sawSkipGeom.Load() {
+		t.Fatal("L11: id=7 did not send skipGeometry=true and bbox to /collections/red_ergnss/items")
 	}
 }
